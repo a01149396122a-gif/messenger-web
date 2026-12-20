@@ -1,6 +1,15 @@
 This folder IS the site root for the gh-pages branch.
-Repo: https://github.com/a01149396122a-gif/messenger-web (public, already created, empty)
-Push as branch gh-pages (root), then Settings -> Pages -> Source: Deploy from a branch -> Branch: gh-pages / (root).
-Built with: flutter build web --release --base-href /messenger-web/ --no-web-resources-cdn --web-content-hash
+Repo: https://github.com/a01149396122a-gif/messenger-web (public)
+Push as branch gh-pages (root). Pages -> Source: Deploy from a branch -> gh-pages / (root).
+
+Build with:
+  flutter build web --release --base-href /messenger-web/ --no-web-resources-cdn
+
+IMPORTANT: do NOT pass --web-content-hash.
+With it, Flutter names the bundle main.dart.<hash>.js. Browsers that still have an
+old service worker cached keep asking for main.dart.js, get a 404, and show a blank
+page. Keep the fixed names (main.dart.js + AssetManifest.*) so the old service worker
+still finds what it asks for, and bump the version so clients refresh.
+
 Do not rename the repo: base href is /messenger-web/.
 Public URL: https://a01149396122a-gif.github.io/messenger-web/
