@@ -1,0 +1,6 @@
+This folder IS the site root for the gh-pages branch.
+Repo: https://github.com/a01149396122a-gif/messenger-web (public, already created, empty)
+Push as branch gh-pages (root), then Settings -> Pages -> Source: Deploy from a branch -> Branch: gh-pages / (root).
+Built with: flutter build web --release --base-href /messenger-web/ --no-web-resources-cdn --web-content-hash
+Do not rename the repo: base href is /messenger-web/.
+Public URL: https://a01149396122a-gif.github.io/messenger-web/
