@@ -19,9 +19,9 @@
   <link rel="manifest" href="manifest.json">
 
   <!-- تحميل مسبق: الاتنين دول أكبر ملفين في أول فتح. بدونهم التحميل بيمشي
-       واحد ورا التاني (main.dart.js?v=98 الأول وبعده canvaskit)، وده بيضاعف
+       واحد ورا التاني (main.dart.js?v=100 الأول وبعده canvaskit)، وده بيضاعف
        وقت الانتظار على شبكة بطيئة. -->
-  <link rel="preload" href="main.dart.js?v=98" as="script">
+  <link rel="preload" href="main.dart.js?v=100" as="script">
   <link rel="preload" href="canvaskit/canvaskit.wasm" as="fetch" type="application/wasm">
 
   <style>
@@ -41,7 +41,7 @@
          الصفحة فيبقى فيه سكرول أفقي — والمتصفح بيسكرولها في RTL (scrollLeft
          سالب) فكل حاجة بتظهر متزحلقة وطبقة اللمس بتقيس على إحداثيات تانية.
          overflow: hidden لوحدها بتخلي scrollLeft صفر دايمًا. */
-      overflow: hidden;
+      overflow: clip;
     }
     #boot {
       position: fixed; inset: 0;
@@ -147,6 +147,6 @@
     }());
   </script>
 
-  <script src="flutter_bootstrap.js?v=98" async></script>
+  <script src="flutter_bootstrap.js?v=100" async></script>
 </body>
 </html>
