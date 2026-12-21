@@ -40800,20 +40800,27 @@ boc(){A.bxt()
 var s=t.H
 A.fS(B.c4,A.byT(),s)
 A.fS(B.dg,A.byT(),s)},
-bxt(){var s,r,q,p,o,n,m,l,k,j=null
+bxt(){var s,r,q,p,o,n,m,l,k,j,i=null
 try{s=v.G.document.querySelectorAll("video")
-m=s.length
-l=m==null?j:A.cq(m)
-r=l==null?0:l
-for(q=0;q<r;++q){p=A.bnh(A.bsA(s,"item",q,j,j,j))
+l=s.length
+k=l==null?i:A.cq(l)
+r=k==null?0:k
+for(q=0;q<r;++q){p=A.bnh(A.bsA(s,"item",q,i,i,i))
 if(p==null)continue
-o=A.bR1(p)
-if(o==null)continue
-n=o.style
+o=p.style
+l=o
+if(l!=null)l.position="absolute"
+l=o
+if(l!=null)l.left="0px"
+l=o
+if(l!=null)l.top="0px"
+n=A.bR1(p)
 if(n==null)continue
-n.left="0px"
-n.top="0px"
-n.direction="ltr"}}catch(k){}},
+m=n.style
+if(m==null)continue
+m.left="0px"
+m.top="0px"
+m.direction="ltr"}}catch(j){}},
 bR1(a){var s,r,q,p,o,n,m,l,k=null
 try{s=a.assignedSlot
 n=s
