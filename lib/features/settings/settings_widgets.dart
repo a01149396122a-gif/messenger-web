@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/design_tokens.dart';
 import '../../widgets/design/app_header.dart';
+import '../../widgets/design/pressable.dart';
 import '../../design/numerals.dart';
 
 bool settingsDark(BuildContext context) =>
@@ -24,6 +25,129 @@ String? settingsHintText(BuildContext context, String? hint) =>
         ? null
         : hint;
 
+/// ديكور الحقل الموحّد في شاشات الدخول والإعدادات: حشو H14 V12،
+/// استدارة r12، حد 1 border (وتركيز 2 accentGoldBorder)، وارتفاع أدنى 48.
+InputDecoration settingsFieldDecoration(
+  BuildContext context, {
+  String? labelText,
+  String? hintText,
+  String? prefixText,
+  String? helperText,
+  Widget? suffixIcon,
+  String? errorText,
+}) {
+  final radius = BorderRadius.circular(Radii.r12);
+  OutlineInputBorder edge(Color color, double width) => OutlineInputBorder(
+        borderRadius: radius,
+        borderSide: BorderSide(color: color, width: width),
+      );
+  return InputDecoration(
+    labelText: labelText,
+    hintText: settingsHintText(context, hintText),
+    prefixText: prefixText,
+    helperText: helperText,
+    suffixIcon: suffixIcon,
+    errorText: errorText,
+    contentPadding: const EdgeInsetsDirectional.symmetric(
+      horizontal: Space.u14,
+      vertical: Space.u12,
+    ),
+    constraints: const BoxConstraints(minHeight: Sizes.touchTargetMin),
+    border: edge(context.colors.border, Sizes.borderWidth),
+    enabledBorder: edge(context.colors.border, Sizes.borderWidth),
+    focusedBorder:
+        edge(context.colors.accentGoldBorder, Sizes.focusBorderWidth),
+    errorBorder: edge(context.colors.danger, Sizes.borderWidth),
+    focusedErrorBorder:
+        edge(context.colors.danger, Sizes.focusBorderWidth),
+  );
+}
+
+/// الزر الأساسي الموحّد: ارتفاع 48، استدارة r12، خلفية accentGold ونص
+/// onAccentGold، وضغط 0.97 في fast (Pressable).
+Widget settingsPrimaryButton(
+  BuildContext context, {
+  required String label,
+  VoidCallback? onPressed,
+  bool loading = false,
+}) {
+  final enabled = onPressed != null && !loading;
+  return Pressable(
+    enabled: enabled,
+    child: FilledButton(
+      onPressed: enabled ? onPressed : null,
+      style: FilledButton.styleFrom(
+        minimumSize: const Size.fromHeight(Sizes.touchTargetMin),
+        backgroundColor: context.colors.accentGold,
+        foregroundColor: context.colors.onAccentGold,
+        disabledBackgroundColor: context.colors.card,
+        disabledForegroundColor: context.colors.textDisabled,
+        // نمط الزرار من التوكنز، وعيلة الخط من TextTheme (اللي الثيم
+        // بيلزق فيها Cairo) — من غير كده الزر بيطلع بحروف مربعة في التست
+        // وبخط النظام على الجهاز.
+        textStyle: context.texts.labelLarge?.merge(context.typography.button),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(Radii.r12),
+        ),
+      ),
+      child: loading
+          ? SizedBox(
+              width: Sizes.iconMd,
+              height: Sizes.iconMd,
+              child: CircularProgressIndicator(
+                strokeWidth: Sizes.focusBorderWidth,
+                color: context.colors.onAccentGold,
+              ),
+            )
+          : Text(label),
+    ),
+  );
+}
+
+/// شريط خطأ داخل الكارت: استدارة r10، شريط 3 عند start بلون الخطر، ونص
+/// caption بلون الخطر.
+Widget settingsErrorBar(BuildContext context, String message) {
+  return Semantics(
+    liveRegion: true,
+    child: Container(
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: context.colors.card,
+        borderRadius: BorderRadius.circular(Radii.r10),
+        border: Border.all(
+          color: context.colors.danger,
+          width: Sizes.borderWidth,
+        ),
+      ),
+      child: IntrinsicHeight(
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Container(
+              width: Sizes.progressBarHeight,
+              color: context.colors.danger,
+            ),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsetsDirectional.symmetric(
+                  horizontal: Space.u12,
+                  vertical: Space.u8,
+                ),
+                child: Text(
+                  message,
+                  style: context.typography.caption.copyWith(
+                    color: context.colors.danger,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
 /// زرار إجراء هدّام: لون ووزن مختلفين عن «إلغاء» عشان ميبقوش شبه بعض.
 TextButton destructiveTextButton(
   BuildContext context, {
@@ -38,12 +162,21 @@ TextButton destructiveTextButton(
     );
 
 class SettingsAppBar extends StatelessWidget implements PreferredSizeWidget {
-  const SettingsAppBar(this.title, {super.key, this.actions, this.back = true});
+  const SettingsAppBar(
+    this.title, {
+    super.key,
+    this.actions,
+    this.back = true,
+    this.divider = false,
+  });
   final String title;
   final List<Widget>? actions;
 
   /// الشاشة الرئيسية مش بيتحط عليها سهم رجوع عقيم.
   final bool back;
+
+  /// فاصل سفلي رفيع تحت الهيدر (شاشة الإعدادات الأم بتطلبه).
+  final bool divider;
 
   @override
   Size get preferredSize => const Size.fromHeight(AppHeader.height);
@@ -54,6 +187,7 @@ class SettingsAppBar extends StatelessWidget implements PreferredSizeWidget {
         title: title,
         onBack: back ? () => Navigator.of(context).maybePop() : null,
         trailingWidgets: actions ?? const <Widget>[],
+        showDivider: divider,
       );
 }
 
@@ -140,13 +274,13 @@ class _ArabicCountedFieldState extends State<ArabicCountedField> {
                   required bool isFocused,
                   required int? maxLength}) =>
               null,
-          decoration: InputDecoration(
+          decoration: settingsFieldDecoration(
+            context,
             labelText: widget.labelText,
-            hintText: settingsHintText(context, widget.hintText),
+            hintText: widget.hintText,
             prefixText: widget.prefixText,
             helperText:
                 '${Ar.number(count)} من ${Ar.number(widget.maxLength)} حرف',
-            helperMaxLines: 1,
           ),
         );
   }
@@ -249,15 +383,13 @@ class SettingsSectionLabel extends StatelessWidget {
       padding: EdgeInsetsDirectional.only(
         start: context.spacing.lg,
         end: context.spacing.lg,
-        top: context.spacing.lg,
+        top: context.spacing.sm,
         bottom: context.spacing.sm,
       ),
       child: Text(
         text,
-        style: context.texts.labelMedium?.copyWith(
-          color: context.colors.textDisabled,
-          fontSize: 13, // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
-          fontWeight: FontWeight.w600,
+        style: context.typography.sectionHeader.copyWith(
+          color: context.colors.textSecondary,
         ),
       ),
     );
@@ -279,8 +411,9 @@ class SettingsCard extends StatelessWidget {
         rows.add(
           Divider(
             height: 1,
-            indent: 56,
-            endIndent: 16,
+            // 66 = 64 + 2 بالتوكنز (حافة الأيقونة 36 + الحشو 16 + فجوة 14).
+            indent: Space.u64 + Space.u2,
+            endIndent: Space.u16,
             thickness: Sizes.dividerThickness,
             color: border,
           ),
@@ -325,6 +458,7 @@ class SettingsTile extends StatelessWidget {
     this.onTap,
     this.iconColor,
     this.titleColor,
+    this.titleStyle,
     this.showChevron = true,
     this.compact = false,
     this.subtitleMaxLines = 2,
@@ -341,6 +475,9 @@ class SettingsTile extends StatelessWidget {
   final VoidCallback? onTap;
   final Color? iconColor;
   final Color? titleColor;
+
+  /// نمط عنوان مختلف لصف معيّن (زي «تسجيل الخروج»: button 15 w600 بلون الخطر).
+  final TextStyle? titleStyle;
   final bool showChevron;
   final bool compact;
 
@@ -352,16 +489,18 @@ class SettingsTile extends StatelessWidget {
   Widget build(BuildContext context) {
     return ListTile(
       onTap: onTap,
+      // صف الإعدادات مش أقل من 64، والشرح بياخد سطرين قبل القص.
+      minTileHeight: Space.u64,
       visualDensity: compact ? const VisualDensity(vertical: -2) : null,
       contentPadding: EdgeInsetsDirectional.only(
         start: context.spacing.lg,
         end: context.spacing.md,
       ),
-      // المواصفة: الأيقونة iconMd جوه شارة 32 بحواف r10 وخلفية
+      // المواصفة: الأيقونة iconMd جوه شارة 36 بحواف r10 وخلفية
       // selectedRowBg، ولون primary (أو danger في الخروج).
       leading: Container(
-        width: Space.u32,
-        height: Space.u32,
+        width: Sizes.avatarChatHeader,
+        height: Sizes.avatarChatHeader,
         decoration: BoxDecoration(
           color: iconColor == null
               ? context.colors.selectedRowBg
@@ -376,14 +515,17 @@ class SettingsTile extends StatelessWidget {
       ),
       title: Text(
         title,
-        style: context.texts.bodyLarge?.copyWith(color: titleColor),
+        style: titleStyle ??
+            context.typography.listTitle.copyWith(color: titleColor),
         maxLines: 2,
         overflow: TextOverflow.ellipsis,
       ),
       subtitle: subtitle == null
           ? null
           : Text(subtitle!,
-              style: context.texts.bodySmall,
+              style: context.typography.caption.copyWith(
+                color: context.colors.textSecondary,
+              ),
               maxLines: subtitleMaxLines,
               overflow: TextOverflow.ellipsis),
       trailing: trailing ??
@@ -408,9 +550,11 @@ class SettingsTile extends StatelessWidget {
                 ),
               if (showChevron) ...<Widget>[
                 SizedBox(width: context.spacing.xs),
-                Icon(Icons.chevron_right,
-                    textDirection: TextDirection.rtl,
-                    size: 20, color: context.colors.textDisabled),
+                // chevron_left بيتقلب في RTL لو سبناه على اتجاه الشاشة،
+                // فبنثبّته ltr عشان يشاور للقدام (شمال في واجهة عربية).
+                Icon(Icons.chevron_left,
+                    textDirection: TextDirection.ltr,
+                    size: Sizes.iconMd, color: context.colors.textDisabled),
               ],
             ],
           ),
@@ -469,19 +613,54 @@ class SettingsSwitchTile extends StatelessWidget {
             )),
       ));
     }
-    return SwitchListTile.adaptive(
-      contentPadding: EdgeInsetsDirectional.only(
-        start: context.spacing.lg,
-        end: context.spacing.md,
+    // الصف الموحّد: مربع أيقونة 36×36، وسويتش ذهبي (thumb accentGold،
+    // track accentGoldSubtle بحد accentGoldBorder، والمطفي textDisabled).
+    return MergeSemantics(
+      child: ListTile(
+        onTap: onChanged == null ? null : () => onChanged!(!value),
+        minTileHeight: Space.u64,
+        contentPadding: EdgeInsetsDirectional.only(
+          start: context.spacing.lg,
+          end: context.spacing.md,
+        ),
+        leading: Container(
+          width: Sizes.avatarChatHeader,
+          height: Sizes.avatarChatHeader,
+          decoration: BoxDecoration(
+            color: context.colors.selectedRowBg,
+            borderRadius: BorderRadius.circular(Radii.r10),
+          ),
+          child: Icon(icon, size: Sizes.iconMd, color: context.colors.primary),
+        ),
+        title: Text(title, style: context.typography.listTitle),
+        subtitle: subtitle == null
+            ? null
+            : Text(
+                subtitle!,
+                style: context.typography.caption.copyWith(
+                  color: context.colors.textSecondary,
+                ),
+              ),
+        trailing: Switch(
+          value: value,
+          onChanged: onChanged,
+          thumbColor: WidgetStateProperty.resolveWith(
+            (states) => states.contains(WidgetState.selected)
+                ? context.colors.accentGold
+                : context.colors.textDisabled,
+          ),
+          trackColor: WidgetStateProperty.resolveWith(
+            (states) => states.contains(WidgetState.selected)
+                ? context.colors.accentGoldSubtle
+                : context.colors.card,
+          ),
+          trackOutlineColor: WidgetStateProperty.resolveWith(
+            (states) => states.contains(WidgetState.selected)
+                ? context.colors.accentGoldBorder
+                : context.colors.border,
+          ),
+        ),
       ),
-      secondary: Icon(icon, size: 22, color: context.colors.textSecondary),
-      title: Text(title, style: context.texts.bodyLarge),
-      subtitle: subtitle == null
-          ? null
-          : Text(subtitle!, style: context.texts.bodySmall),
-      value: value,
-      activeThumbColor: context.colors.primary,
-      onChanged: onChanged,
     );
   }
 }
@@ -508,24 +687,32 @@ class SettingsRadioTile<T> extends StatelessWidget {
     final selected = value == groupValue;
     return ListTile(
       onTap: () => onSelected(value),
+      // راديو: ارتفاع أدنى 56، والمحدد بلون accentGold.
+      minTileHeight: Sizes.touchTargetMin + Space.u8,
       contentPadding: EdgeInsetsDirectional.only(
         start: context.spacing.lg,
         end: context.spacing.md,
       ),
       title: Text(
         title,
-        style: context.texts.bodyLarge?.copyWith(
-          color: selected ? context.colors.primary : null,
+        style: context.typography.listTitle.copyWith(
+          color: selected ? context.colors.accentGold : null,
           fontWeight: selected ? FontWeight.w600 : null,
         ),
       ),
       subtitle: subtitle == null
           ? null
-          : Text(subtitle!, style: context.texts.bodySmall),
+          : Text(
+              subtitle!,
+              style: context.typography.caption.copyWith(
+                color: context.colors.textSecondary,
+              ),
+            ),
       trailing: Icon(
         selected ? Icons.radio_button_checked : Icons.radio_button_unchecked,
-        size: 20,
-        color: selected ? context.colors.primary : context.colors.textDisabled,
+        size: Sizes.iconMd,
+        color:
+            selected ? context.colors.accentGold : context.colors.textDisabled,
       ),
     );
   }

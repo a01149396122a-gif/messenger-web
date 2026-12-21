@@ -79,8 +79,8 @@ void main() {
     }
 
     test('emerald وocean لكل واحد كانفس مكالمة مختلف', () {
-      expect(AppTheme.emeraldLight.callCanvas, const Color(0xFF0B141A));
-      expect(AppTheme.emeraldDark.callCanvas, const Color(0xFF0B141A));
+      expect(AppTheme.emeraldLight.callCanvas, const Color(0xFF071210));
+      expect(AppTheme.emeraldDark.callCanvas, const Color(0xFF071210));
       expect(AppTheme.oceanLight.callCanvas, const Color(0xFF0B1220));
       expect(AppTheme.oceanDark.callCanvas, const Color(0xFF0B1220));
     });
@@ -106,8 +106,9 @@ void main() {
     test('الددات المتفق عليها', () {
       expect(m.pulse, const Duration(milliseconds: 900));
       expect(m.callPulse, const Duration(milliseconds: 1600));
-      expect(m.highlightHold, const Duration(milliseconds: 600));
-      expect(m.toastHold, const Duration(milliseconds: 2500));
+      // مهل العرض (توست/تمييز) انتقلت لـAppTiming: الحركة تقفلها، المهلة لأ.
+      expect(AppTiming.base.highlightHold, const Duration(milliseconds: 600));
+      expect(AppTiming.base.toastHold, const Duration(milliseconds: 2500));
       expect(m.staggerStep, const Duration(milliseconds: 20));
     });
 

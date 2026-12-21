@@ -53,13 +53,14 @@ void main() {
     expect(m.normal, const Duration(milliseconds: 200));
     expect(m.slow, const Duration(milliseconds: 320));
     expect(m.skeleton, const Duration(milliseconds: 1200));
-    expect(m.storyText, const Duration(seconds: 5));
-    expect(m.storyImage, const Duration(seconds: 7));
+    // مهل العرض بقت في AppTiming ومش بتتأثر بمفتاح الحركة.
+    expect(AppTiming.base.storyText, const Duration(seconds: 5));
+    expect(AppTiming.base.storyImage, const Duration(seconds: 7));
     expect(m.pulse, const Duration(milliseconds: 900));
     expect(m.callPulse, const Duration(milliseconds: 1600));
-    expect(m.highlightHold, const Duration(milliseconds: 600));
-    expect(m.toastHold, const Duration(milliseconds: 2500));
-    expect(m.stripHold, const Duration(milliseconds: 2500));
+    expect(AppTiming.base.highlightHold, const Duration(milliseconds: 600));
+    expect(AppTiming.base.toastHold, const Duration(milliseconds: 2500));
+    expect(AppTiming.base.stripHold, const Duration(milliseconds: 2500));
     expect(m.staggerStep, const Duration(milliseconds: 20));
     expect(m.pressedScale, 0.97);
     expect(m.locked, isFalse);
@@ -141,6 +142,27 @@ void main() {
         reason: 'أفتح نقطة في ${hex.toRadixString(16)} = '
             '${ratio.toStringAsFixed(2)}:1',
       );
+    }
+  });
+
+  test('الظلال: goldGlow توهج هادي مبني على accentGold', () {
+    for (final MapEntry<String, AppColors> e in <String, AppColors>{
+      'emeraldLight': AppTheme.emeraldLight,
+      'emeraldDark': AppTheme.emeraldDark,
+      'oceanLight': AppTheme.oceanLight,
+      'oceanDark': AppTheme.oceanDark,
+    }.entries) {
+      final AppShadows shadows = AppShadows.fromColor(
+        e.value.shadowColor,
+        isDark: e.key.endsWith('Dark'),
+        accentGold: e.value.accentGold,
+      );
+      expect(shadows.goldGlow, hasLength(1), reason: e.key);
+      final BoxShadow glow = shadows.goldGlow.first;
+      expect(glow.color.a, lessThanOrEqualTo(0.2), reason: e.key);
+      expect(glow.color.r, closeTo(e.value.accentGold.r, 0.001), reason: e.key);
+      expect(glow.color.g, closeTo(e.value.accentGold.g, 0.001), reason: e.key);
+      expect(glow.blurRadius, greaterThan(0), reason: e.key);
     }
   });
 }

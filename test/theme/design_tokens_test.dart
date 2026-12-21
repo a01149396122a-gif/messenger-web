@@ -26,6 +26,11 @@ void _verifyPaletteContrast(AppColors c, String label) {
     ('textDisabled on card', c.textDisabled, c.card),
     ('textDisabled on chatCanvas', c.textDisabled, c.chatCanvas),
     ('onPrimary on primary', c.onPrimary, c.primary),
+    ('accentGold on surface', c.accentGold, c.surface),
+    ('accentGold on card', c.accentGold, c.card),
+    ('onAccentGold on accentGold', c.onAccentGold, c.accentGold),
+    ('accentGoldOnBubbleOut on bubbleOutgoingBg', c.accentGoldOnBubbleOut,
+        c.bubbleOutgoingBg),
     ('primary on card', c.primary, c.card),
     ('primary on surface', c.primary, c.surface),
     ('onSuccess on success', c.onSuccess, c.success),
@@ -200,7 +205,11 @@ void main() {
     });
 
     test('AppShadows.lerp interpolates blurRadius and offset', () {
-      final a = AppShadows.fromColor(const Color(0xFF000000), isDark: false);
+      final a = AppShadows.fromColor(
+        const Color(0xFF000000),
+        isDark: false,
+        accentGold: const Color(0xFFD4AF37),
+      );
       final b = a.copyWith(
         card: const <BoxShadow>[
           BoxShadow(color: Color(0x66000000), blurRadius: 14, offset: Offset(0, 6)),

@@ -403,6 +403,10 @@ class _ChatScreenState extends State<ChatScreen>
   /// آخر حالة شبكة معروفة من المتصفح (navigator.onLine).
   bool _online = true;
 
+  /// تركيز حقل الكتابة: الحد بيتحول ذهبي 2 عند التركيز (المواصفة).
+  final FocusNode _composerFocus = FocusNode();
+  bool _composerFocused = false;
+
   /// مؤقت بيحاول يفرّغ الطابور كل 10 ثواني — بيشتغل بس لما يكون فيه
   /// رسايل مستنية، عشان ما يفضلش يصحي الجهاز على الفاضي.
   Timer? _outboxRetry;
@@ -508,6 +512,10 @@ class _ChatScreenState extends State<ChatScreen>
     // الشبكة: أول ما المتصفح يقول إن النت رجع، بنحاول نبعت فورًا بدل ما
     // نستنى المستخدم يقفل الشات ويفتحه تاني.
     NetworkStatus.instance.start();
+    _composerFocus.addListener(() {
+      if (!mounted || _composerFocused == _composerFocus.hasFocus) return;
+      setState(() => _composerFocused = _composerFocus.hasFocus);
+    });
     _online = NetworkStatus.instance.isOnline;
     _networkSub = NetworkStatus.instance.changes.listen((online) {
       if (!mounted) return;
@@ -640,6 +648,7 @@ class _ChatScreenState extends State<ChatScreen>
     unawaited(_flushRead());
     _draftTimer?.cancel();
     _settleTimer?.cancel();
+    _composerFocus.dispose();
     unawaited(_flushCacheSave());
     // بنحفظ المسودة فورًا عند الخروج بدل ما نستنى المؤقت.
     final draft = _input.text;
@@ -1288,7 +1297,7 @@ class _ChatScreenState extends State<ChatScreen>
           alignment: 0.35,
         );
         setState(() => _highlightedMessageId = messageId);
-        Future<void>.delayed(context.motion.highlightHold, () {
+        Future<void>.delayed(context.timing.highlightHold, () {
           if (mounted && _highlightedMessageId == messageId) {
             setState(() => _highlightedMessageId = null);
           }
@@ -1908,17 +1917,24 @@ class _ChatScreenState extends State<ChatScreen>
         onTap: () => _jumpToSeq(seq: newest.seq, messageId: newest.id),
         child: Container(
           width: double.infinity,
-          // المواصفة: pinnedBarMinHeight 48 (توكن محلي، مش في جدول ٤).
+          // المواصفة: 48 ارتفاع، إطار ذهبي رفيع، ومسافة 12×6 حواليه.
+          margin: EdgeInsetsDirectional.symmetric(
+            horizontal: context.spacing.md,
+            vertical: Space.u6,
+          ),
           constraints: const BoxConstraints(minHeight: _pinnedBarMinHeight),
           decoration: BoxDecoration(
-            color: context.colors.card,
-            border: Border(bottom: BorderSide(color: c.barDivider)),
+            color: context.colors.accentGoldSubtle,
+            border: Border.all(
+              color: context.colors.accentGoldBorder,
+              width: Sizes.borderWidth,
+            ),
+            borderRadius: BorderRadius.circular(Radii.r12),
+            boxShadow: context.shadows.card,
           ),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              // شريط جانبي primary بعرض u3 عند start.
-              Container(width: Space.u3, color: context.colors.primary),
               Expanded(
                 child: Padding(
                   padding: EdgeInsets.symmetric(
@@ -1927,14 +1943,20 @@ class _ChatScreenState extends State<ChatScreen>
                   ),
                   child: Row(
             children: <Widget>[
-              Icon(Icons.push_pin_outlined, size: 16, color: c.inputIcon),
+              Icon(
+                Icons.push_pin_rounded,
+                size: Sizes.iconXs,
+                color: context.colors.accentGold,
+              ),
               SizedBox(width: context.spacing.sm),
               Expanded(
                 child: Text(
                   label.isEmpty ? 'رسالة مثبتة' : label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 12, color: c.incomingText), // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+                  style: context.typography.meta.copyWith(
+                    color: context.colors.textPrimary,
+                  ),
                 ),
               ),
               if (_pinned.length > 1)
@@ -1942,6 +1964,15 @@ class _ChatScreenState extends State<ChatScreen>
                   '${Ar.number(_pinned.length)} مثبتة',
                   style: context.typography.meta.copyWith(color: context.colors.textSecondary),
                 ),
+              IconButton(
+                tooltip: 'إلغاء التثبيت',
+                onPressed: () => unawaited(_togglePin(newest)),
+                icon: Icon(
+                  Icons.close_rounded,
+                  size: Sizes.iconSm,
+                  color: context.colors.textSecondary,
+                ),
+              ),
                   ],
                 ),
                   ),
@@ -3128,9 +3159,9 @@ class _ChatScreenState extends State<ChatScreen>
                       bottom: Space.u3,
                     ),
                     child: Container(
-                      width: Space.u4 + 0.6,
+                      width: Space.u3,
                       decoration: BoxDecoration(
-                        color: mine ? c.quoteOutBar : c.quoteInBar,
+                        color: context.colors.accentGold,
                         borderRadius: BorderRadius.circular(Radii.r2),
                       ),
                     ),
@@ -3157,7 +3188,9 @@ class _ChatScreenState extends State<ChatScreen>
                               fontSize: ChatTypography.quoteSenderSize, // design-lint: ok
                               fontWeight: FontWeight.w600,
                               height: 1.2,
-                              color: mine ? c.quoteOutSender : c.quoteInSender,
+                              color: mine
+                                  ? context.colors.accentGoldOnBubbleOut
+                                  : c.quoteInSender,
                             ),
                           ),
                           const SizedBox(height: Space.u2),
@@ -4498,7 +4531,6 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   Widget _daySeparator(DateTime at) {
-    final c = AppChatColors.of(context);
     final local = at.toLocal();
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
@@ -4514,23 +4546,23 @@ class _ChatScreenState extends State<ChatScreen>
     }
     // فاصل اليوم: شيب صغير بحشوة فاتحة ونص هادي، زي المرجع.
     return Container(
-      margin: const EdgeInsets.only(top: Space.u14, bottom: Space.u12),
+      margin: const EdgeInsets.symmetric(vertical: Space.u8),
       padding: const EdgeInsets.symmetric(
-        horizontal: Space.u14,
-        vertical: Space.u6,
+        horizontal: Space.u12,
+        vertical: Space.u4,
       ),
       decoration: BoxDecoration(
-        color: c.dateChipBg,
-        borderRadius: BorderRadius.circular(Radii.r16),
+        color: context.colors.card,
+        border: Border.all(
+          color: context.colors.border,
+          width: Sizes.dividerThickness,
+        ),
+        borderRadius: BorderRadius.circular(Radii.pill),
       ),
       child: Text(
         label,
-        style: TextStyle(
-          fontSize: ChatTypography.dateSize + 0.5, // design-lint: ok
-          fontWeight: FontWeight.w500,
-          height: 1.2,
-          letterSpacing: 0,
-          color: c.dateChipText,
+        style: context.typography.badge.copyWith(
+          color: context.colors.textSecondary,
         ),
       ),
     );
@@ -4809,7 +4841,11 @@ class _ChatScreenState extends State<ChatScreen>
       height: 1.5, // design-lint: ok (ارتفاع السطر 1.5 للنص العربي)
       letterSpacing: 0,
       leadingDistribution: TextLeadingDistribution.even,
-      color: mine ? c.outgoingText : c.incomingText,
+      // المواصفة: الرسالة المحذوفة نص مائل بلون معطّل.
+      fontStyle: message.isDeleted ? FontStyle.italic : null,
+      color: message.isDeleted
+          ? context.colors.textDisabled
+          : (mine ? c.outgoingText : c.incomingText),
     );
     final long = text.length > 700 || '\n'.allMatches(text).length > 10;
     final expanded = _expandedMessages.contains(message.id);
@@ -5016,6 +5052,11 @@ class _ChatScreenState extends State<ChatScreen>
           ),
           decoration: BoxDecoration(
             color: mine ? c.outgoingBubble : c.incomingBubble,
+            // المواصفة: إطار ذهبي رفيع حوالين الفقاعة.
+            border: Border.all(
+              color: context.colors.accentGoldBorder,
+              width: Sizes.borderWidth,
+            ),
             // زاوية علوية «مدببة» من ناحية المرسل (4) والباقي 12.
             // المواصفة: 18 لكل الزوايا ما عدا الزاوية السفلية من ناحية
             // المرسل (bubbleTail 4) — الصادر على ناحية النهاية، والوارد
@@ -5040,7 +5081,7 @@ class _ChatScreenState extends State<ChatScreen>
                 ? <BoxShadow>[
                     BoxShadow(color: c.statusRead, spreadRadius: Sizes.ringSpread),
                   ]
-                : (mine ? const <BoxShadow>[] : c.bubbleShadow),
+                : context.shadows.bubble,
           ),
           child: CustomPaint(
             // الذيل لأول/آخر فقاعة بالمجموعة بس، زي المواصفة.
@@ -5163,6 +5204,10 @@ class _ChatScreenState extends State<ChatScreen>
                         onTap: () => _react(message, e.key),
                         onLongPress: () => _showReactors(message, e.key),
                         child: Container(
+                          // المواصفة: شارة التفاعلات 24 على الأقل.
+                          constraints: const BoxConstraints(
+                            minHeight: Space.u24,
+                          ),
                           padding: const EdgeInsets.symmetric(
                             horizontal: Space.u8,
                             vertical: Space.u1,
@@ -5173,8 +5218,8 @@ class _ChatScreenState extends State<ChatScreen>
                             borderRadius: BorderRadius.circular(Radii.pill),
                             border: Border.all(
                               color: selected
-                                  ? c.reactionSelectedBorder
-                                  : c.reactionBorder,
+                                  ? context.colors.accentGold
+                                  : context.colors.accentGoldBorder,
                             ),
                           ),
                           child: Text(
@@ -5492,16 +5537,18 @@ class _ChatScreenState extends State<ChatScreen>
           mainAxisSize: MainAxisSize.min,
           children: [
             Container(
-              height: 34,
-              width: 34,
+              // المواصفة: زر التشغيل 36 (توكن 36 الوحيد حاليًا).
+              height: Sizes.avatarChatHeader,
+              width: Sizes.avatarChatHeader,
               decoration: BoxDecoration(
-                color: context.colors.selectedRowBg,
+                // المواصفة: زر التشغيل ذهبي بأيقونة onAccentGold.
+                color: context.colors.accentGold,
                 shape: BoxShape.circle,
               ),
               child: Icon(
                 playing ? Icons.stop_rounded : Icons.play_arrow_rounded,
                 size: 22,
-                color: context.colors.primary,
+                color: context.colors.onAccentGold,
               ),
             ),
             const SizedBox(width: Space.u10),
@@ -5960,13 +6007,29 @@ class _ChatScreenState extends State<ChatScreen>
         // فورًا عشان الرسالة تظهر، ولو رجع مايك في اللحظة دي أي ضغطة
         // تانية بتسجّل صوت بدل ما تبعت.
         final sending = _sendingText;
+        // المايك المعطّل (جهاز مش بيدعم التسجيل): الزر بيبان معطّل بخلفية
+        // card وحد border وأيقونة textDisabled — أوضح وأمين على التباين
+        // من تخفيف الذهبي.
+        final voiceDisabled = !hasText && !sending && _voiceUnsupported;
         // المواصفة: زر دائري واحد touchTargetMin (48).
         return SizedBox(
           width: _scaled(context, Sizes.touchTargetMin, maxFactor: 1.2),
           height: _scaled(context, Sizes.touchTargetMin, maxFactor: 1.2),
           child: Material(
-            color: sending ? c.sendBtnBg.withValues(alpha: Opacities.a60) : c.sendBtnBg,
-            shape: const CircleBorder(),
+            color: voiceDisabled
+                ? context.colors.card
+                : (sending
+                      ? context.colors.accentGold
+                          .withValues(alpha: Opacities.a60)
+                      : context.colors.accentGold),
+            shape: CircleBorder(
+              side: voiceDisabled
+                  ? BorderSide(
+                      color: context.colors.border,
+                      width: Sizes.borderWidth,
+                    )
+                  : BorderSide.none,
+            ),
             clipBehavior: Clip.antiAlias,
             child: InkWell(
               onTap: hasText
@@ -5995,7 +6058,7 @@ class _ChatScreenState extends State<ChatScreen>
                           semanticLabel: 'إرسال',
                           key: const ValueKey<String>('send'),
                           size: _scaled(context, 22, maxFactor: 1.2),
-                          color: c.sendBtnIcon,
+                          color: context.colors.onAccentGold,
                         )
                       : Icon(
                           Icons.mic_rounded,
@@ -6004,9 +6067,11 @@ class _ChatScreenState extends State<ChatScreen>
                           size: _scaled(context, 24, maxFactor: 1.2),
                           // مش مدعوم: الزرار بيفضل ظاهر بلون باهت، والضغط
                           // بيشرح السبب — بدل ما يبان شغال وهو ميّت.
+                          // المايك المعطّل: textDisabled المعتم (قرار
+                          // التصميم) بدل تخفيف الذهبي بشفافية 0.45.
                           color: _voiceUnsupported
-                              ? c.sendBtnIcon.withValues(alpha: Opacities.a45)
-                              : c.sendBtnIcon,
+                              ? context.colors.textDisabled
+                              : context.colors.onAccentGold,
                         ),
                 ),
               ),
@@ -6154,7 +6219,14 @@ class _ChatScreenState extends State<ChatScreen>
           decoration: BoxDecoration(
             color: c.inputFieldBg,
             borderRadius: BorderRadius.circular(Radii.r24),
-            border: Border.all(color: c.inputFieldBorder),
+            border: Border.all(
+              color: _composerFocused
+                  ? context.colors.accentGoldBorder
+                  : c.inputFieldBorder,
+              width: _composerFocused
+                  ? Sizes.focusBorderWidth
+                  : Sizes.borderWidth,
+            ),
           ),
           padding: const EdgeInsets.all(Space.u4),
           child: Row(
@@ -6181,6 +6253,7 @@ class _ChatScreenState extends State<ChatScreen>
                         onKeyEvent: _onComposerKey,
                         child: TextField(
                         controller: _input,
+                        focusNode: _composerFocus,
                         onChanged: (value) {
                           // حارس تاني لو المتصفح كتب السطر الجديد قبل ما
                           // يوصلنا المفتاح: نشيله ونبعت بدل ما الفقاعة تبقى
@@ -6547,7 +6620,9 @@ class _ChatScreenState extends State<ChatScreen>
     final bool selecting = _selection.isNotEmpty;
     final String title = _titleOverride ?? widget.chat.titleFor(widget.me.id);
     return PreferredSize(
-      preferredSize: Size.fromHeight(_headerScale * Space.u64 + top),
+      preferredSize: Size.fromHeight(
+        _headerScale * ChatHeaderMetrics.barHeight + top,
+      ),
       child: AppHeader(
         // العنوان والحالة بيدخلوا بحركة أول ما المحادثة تفتح (صف ٦).
         animateTitle: true,
@@ -6563,8 +6638,8 @@ class _ChatScreenState extends State<ChatScreen>
             : (widget.chat.isGroup ? _openGroupInfo : _openContactProfile),
         scale: _headerScale,
         showDivider: true,
-        // المواصفة: هيدر المحادثة u64.
-        barHeight: Space.u64,
+        // المواصفة: هيدر المحادثة 56.
+        barHeight: ChatHeaderMetrics.barHeight,
         actions: selecting ? _selectionActions(c) : _conversationActions(c),
       ),
     );
@@ -6679,11 +6754,23 @@ class _ChatScreenState extends State<ChatScreen>
                       ),
                       Center(
                         child: _settled
-                            ? Text(
-                                'مفيش رسايل لسه — ابدأ الكلام',
-                                style: TextStyle(
-                                  color: context.colors.textDisabled,
-                                ),
+                            ? Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  // المواصفة: الحالة الفاضية بأيقونة ذهبية.
+                                  Icon(
+                                    Icons.waving_hand_outlined,
+                                    size: Sizes.iconXxl,
+                                    color: context.colors.accentGold,
+                                  ),
+                                  SizedBox(height: context.spacing.sm),
+                                  Text(
+                                    'مفيش رسايل لسه — ابدأ الكلام',
+                                    style: TextStyle(
+                                      color: context.colors.textDisabled,
+                                    ),
+                                  ),
+                                ],
                               )
                             // مفيش سبينر: أنيميشن مالوش نهاية بيمنع pumpAndSettle
                             // في التستات، والشاشة أصلًا بتفضى لجزء من الثانية.

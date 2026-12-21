@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:messenger/features/permissions/permission_prompt.dart';
 import 'package:messenger/data/permission_service.dart';
 import 'package:messenger/features/permissions/permissions_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -94,14 +95,28 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('الإشعارات'), findsOneWidget);
-    expect(find.text('الميكروفون'), findsOneWidget);
-    expect(find.text('الصور'), findsOneWidget);
-    expect(find.text('الكاميرا'), findsOneWidget);
-    expect(find.text('مفتوح'), findsOneWidget);
+    // الكروت أطول من ٦٠٠px (تست فيوبورت)، والـListView بيبني اللي في
+    // نطاق الكاش بس — فبننزل لكل صف قبل ما نتأكد إنه موجود.
     // الميكروفون والكاميرا: الستاب بيرجّع «مرفوض» لأي إذن مش في الخريطة.
-    expect(find.text('مقفول — ينفع تطلبه تاني'), findsNWidgets(2));
-    expect(find.text('مقفول نهائيًا — من إعدادات النظام'), findsOneWidget);
+    const closed = 'مقفول — ينفع تطلبه تاني';
+    final expected = <String, String>{
+      'الإشعارات': 'مفتوح',
+      'الميكروفون': closed,
+      'الصور': 'مقفول نهائيًا — من إعدادات النظام',
+      'الكاميرا': closed,
+    };
+    for (final entry in expected.entries) {
+      await tester.scrollUntilVisible(find.text(entry.key), 160);
+      await tester.pumpAndSettle();
+      expect(find.text(entry.key), findsOneWidget);
+      // الشارة جوه نفس الكارت: بنقصر البحث على عمود الكارت عشان
+      // كروت تانية ممكن تكون ظاهرة في نفس اللحظة بنفس النص.
+      final card = find
+          .ancestor(of: find.text(entry.key), matching: find.byType(Column))
+          .first;
+      expect(find.descendant(of: card, matching: find.text(entry.value)),
+          findsOneWidget);
+    }
   });
 
 
@@ -120,10 +135,20 @@ void main() {
     expect(find.text('مش متاح على الجهاز ده'), findsNothing);
     expect(find.text('بيتطلب وقت الاستخدام'), findsWidgets);
 
-    await tester.tap(find.text('الإشعارات'));
+    // القسم ٨ حوّل الصف لكارت بزرار صريح: «مفتوح — إزاي أقفله» أو
+    // «فعّل الإذن». الإشعارات أول كارت في الترتيب، فبندوس زراره.
+    final notifCard = find
+        .ancestor(
+          of: find.text('الإشعارات'),
+          matching: find.byType(Container),
+        )
+        .first;
+    await tester.tap(
+      find.descendant(of: notifCard, matching: find.byType(FilledButton)),
+    );
     await tester.pumpAndSettle();
 
-    expect(find.byType(AlertDialog), findsOneWidget);
+    expect(find.byType(PermissionDialog), findsOneWidget);
     expect(find.text('تمام'), findsOneWidget);
   });
 
@@ -141,10 +166,20 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('الإشعارات'));
+    // القسم ٨ حوّل الصف لكارت بزرار صريح: «مفتوح — إزاي أقفله» أو
+    // «فعّل الإذن». الإشعارات أول كارت في الترتيب، فبندوس زراره.
+    final notifCard = find
+        .ancestor(
+          of: find.text('الإشعارات'),
+          matching: find.byType(Container),
+        )
+        .first;
+    await tester.tap(
+      find.descendant(of: notifCard, matching: find.byType(FilledButton)),
+    );
     await tester.pumpAndSettle();
 
-    expect(find.byType(AlertDialog), findsOneWidget);
+    expect(find.byType(PermissionDialog), findsOneWidget);
     expect(find.text('افتح الإعدادات'), findsOneWidget);
   });
 }

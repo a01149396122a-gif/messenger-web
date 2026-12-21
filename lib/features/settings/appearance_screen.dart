@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../../data/theme_mode_service.dart';
+import '../../data/theme_preset_service.dart';
+import '../../design/app_design.dart';
 import '../../theme/app_theme.dart';
 import 'settings_widgets.dart';
 
@@ -11,13 +13,110 @@ class AppearanceScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: const SettingsAppBar('المظهر'),
+      appBar: const SettingsAppBar('المظهر', divider: true),
       body: DesktopSettingsBody(
         child: SettingsScrollFade(child: ValueListenableBuilder<ThemeMode>(
         valueListenable: ThemeModeService.instance.mode,
         builder: (context, mode, _) => ListView(
-          padding: EdgeInsets.only(bottom: context.spacing.xxl),
+          padding: const EdgeInsetsDirectional.symmetric(
+          horizontal: Space.u16,
+          vertical: Space.u12,
+        ),
           children: <Widget>[
+            // بطاقتا الباليت: النشطة accentGoldSubtle بحد 2 accentGoldBorder،
+            // وفيها عينتان 24: primary وaccentGold.
+            const SettingsSectionLabel('باليت التطبيق'),
+            ValueListenableBuilder<ThemePreset>(
+              valueListenable: activePreset,
+              builder: (context, preset, _) => Padding(
+                padding: EdgeInsetsDirectional.symmetric(
+                  horizontal: Space.u16,
+                ),
+                child: Row(
+                  children: <Widget>[
+                    for (final option in ThemePreset.values)
+                      Expanded(
+                        child: Padding(
+                          padding: EdgeInsetsDirectional.only(
+                            start: option == ThemePreset.emerald ? 0 : Space.u8,
+                            end: option == ThemePreset.emerald ? Space.u8 : 0,
+                          ),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(Radii.r16),
+                            onTap: () =>
+                                ThemePresetService.instance.set(option),
+                            child: Container(
+                              constraints: const BoxConstraints(
+                                minHeight: Space.u72,
+                              ),
+                              padding: const EdgeInsets.all(Space.u12),
+                              decoration: BoxDecoration(
+                                color: preset == option
+                                    ? context.colors.accentGoldSubtle
+                                    : context.colors.card,
+                                borderRadius: BorderRadius.circular(Radii.r16),
+                                border: Border.all(
+                                  color: preset == option
+                                      ? context.colors.accentGoldBorder
+                                      : context.colors.border,
+                                  width: preset == option
+                                      ? Sizes.focusBorderWidth
+                                      : Sizes.borderWidth,
+                                ),
+                                boxShadow: context.shadows.card,
+                              ),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Row(
+                                    children: <Widget>[
+                                      for (final dot in <Color>[
+                                        // لون الباليت نفسها مش الباليت النشطة.
+                                        (option == ThemePreset.emerald
+                                                ? (Theme.of(context)
+                                                            .brightness ==
+                                                        Brightness.dark
+                                                    ? AppTheme.emeraldDark
+                                                    : AppTheme.emeraldLight)
+                                                : (Theme.of(context)
+                                                            .brightness ==
+                                                        Brightness.dark
+                                                    ? AppTheme.oceanDark
+                                                    : AppTheme.oceanLight))
+                                            .primary,
+                                        context.colors.accentGold,
+                                      ])
+                                        Padding(
+                                          padding: EdgeInsetsDirectional.only(
+                                            end: Space.u6,
+                                          ),
+                                          child: Container(
+                                            width: Space.u24,
+                                            height: Space.u24,
+                                            decoration: BoxDecoration(
+                                              color: dot,
+                                              shape: BoxShape.circle,
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                  SizedBox(height: context.spacing.xs),
+                                  Text(
+                                    ThemePresetService.label(option),
+                                    style: context.typography.listTitle,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
             const SettingsSectionLabel('ألوان التطبيق'),
             SettingsCard(
               children: <Widget>[
@@ -39,6 +138,22 @@ class AppearanceScreen extends StatelessWidget {
                   ),
               ],
             ),
+            // تقليل الحركة: بيقفل كل مدد ومنحنيات التطبيق من مكان واحد.
+            const SettingsSectionLabel('الحركة'),
+            ValueListenableBuilder<AppDesign>(
+              valueListenable: activeDesign,
+              builder: (context, design, _) => SettingsCard(
+                children: <Widget>[
+                  SettingsSwitchTile(
+                    icon: Icons.motion_photos_off_outlined,
+                    title: 'تقليل الحركة',
+                    subtitle: 'بيقلل الأنيميشن في كل الشاشات',
+                    value: !design.motionEnabled,
+                    onChanged: (reduce) => setMotionEnabled(!reduce),
+                  ),
+                ],
+              ),
+            ),
             Padding(
               padding: EdgeInsetsDirectional.fromSTEB(
                 context.spacing.xl,
@@ -48,7 +163,9 @@ class AppearanceScreen extends StatelessWidget {
               ),
               child: Text(
                 'الاختيار بيتحفظ على الجهاز، وبيتطبق على كل الشاشات.',
-                style: context.texts.bodySmall,
+                style: context.typography.caption.copyWith(
+                  color: context.colors.textSecondary,
+                ),
               ),
             ),
           ],

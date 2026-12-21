@@ -9,6 +9,7 @@ import '../../data/chat_repository.dart';
 import '../../data/models/app_user.dart';
 import '../../data/theme_mode_service.dart';
 import '../../theme/app_theme.dart';
+import '../../widgets/design/app_card.dart';
 import '../common/user_avatar.dart';
 import '../update/update_gate.dart';
 import 'help_screen.dart';
@@ -203,33 +204,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: const SettingsAppBar('الإعدادات'),
+      appBar: const SettingsAppBar('الإعدادات', divider: true),
       body: DesktopSettingsBody(child: SettingsScrollFade(child: Scrollbar(
         controller: _scroll,
         thumbVisibility: true,
         child: ListView(
         controller: _scroll,
-        padding: EdgeInsets.only(bottom: context.spacing.xxl),
+        padding: EdgeInsets.only(bottom: Space.u24),
         children: <Widget>[
           _buildHeader(context),
           // المواصفة: ٤ مجموعات بينهم u20، وكل مجموعة sectionHeader + كارت.
           const SettingsSectionLabel('الحساب والخصوصية'),
           SettingsCard(children: [
             SettingsTile(
-                compact: true,
                 icon: Icons.person_outline_rounded,
                 title: 'الحساب',
                 subtitle: 'الاسم والنبذة',
                 onTap: _openAccount),
             SettingsTile(
-                compact: true,
                 icon: Icons.lock_outline_rounded,
                 title: 'الخصوصية',
                 subtitle: 'الظهور وعلامات القراءة والمحظورون',
                 onTap: () => _open(
                     PrivacySettingsScreen(repository: widget.repository))),
             SettingsTile(
-                compact: true,
                 icon: Icons.fingerprint,
                 title: 'قفل التطبيق',
                 subtitle: 'رقم سري أو بصمة قبل ما يفتح',
@@ -238,13 +236,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SettingsSectionLabel('الإشعارات والبيانات'),
           SettingsCard(children: [
             SettingsTile(
-                compact: true,
                 icon: Icons.notifications_none_rounded,
                 title: 'الإشعارات',
                 subtitle: 'النغمة والاهتزاز والمعاينة',
                 onTap: () => _open(const NotificationsSettingsScreen())),
             SettingsTile(
-                compact: true,
                 icon: Icons.data_usage_rounded,
                 title: 'البيانات والتخزين',
                 subtitle: 'التحميل التلقائي واستهلاك الشبكة والكاش',
@@ -254,14 +250,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SettingsSectionLabel('الشكل والمحادثات'),
           SettingsCard(children: [
             SettingsTile(
-                compact: true,
                 icon: Icons.palette_outlined,
                 title: 'المظهر',
                 subtitle: ThemeModeService.label(
                     ThemeModeService.instance.mode.value),
                 onTap: () => _open(const AppearanceScreen())),
             SettingsTile(
-                compact: true,
                 icon: Icons.chat_outlined,
                 title: 'المحادثات',
                 subtitle: 'الخلفية وحجم الخط',
@@ -271,7 +265,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SettingsSectionLabel('المساعدة ومعلومات التطبيق'),
           SettingsCard(children: [
             SettingsTile(
-                compact: true,
                 icon: Icons.help_outline_rounded,
                 title: 'المساعدة',
                 subtitle: 'أسئلة شائعة والأذونات',
@@ -282,7 +275,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
             // منها أي اختيار: المستخدم بيروح ويرجع على الفاضي. دلوقتي
             // بيقول الحقيقة في سطر مكانه.
             SettingsTile(
-                compact: true,
                 icon: Icons.language_rounded,
                 title: 'اللغة',
                 subtitle: 'العربية فقط',
@@ -293,13 +285,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           content: Text('التطبيق عربي بس دلوقتي — مفيش لغات تانية.')),
                     )),
             SettingsTile(
-                compact: true,
                 icon: Icons.system_update_alt_rounded,
                 title: 'تحديث التطبيق',
                 subtitle: 'النسخة الحالية ${_version ?? 'غير معروفة'}',
                 value: _checkingUpdate ? 'بيفحص…' : null,
                 onTap: _checkingUpdate ? null : _checkUpdate),
           ]),
+          _buildDeveloperCard(context),
           // تذييل: الإصدار في النص، وزر الخروج في كارت لوحده بلون danger.
           Padding(
             padding: EdgeInsetsDirectional.only(
@@ -311,24 +303,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 textDirection: TextDirection.ltr,
                 child: Text(
                   _version == null ? '' : 'رسايل $_version',
-                  style: context.typography.meta
-                      .copyWith(color: context.colors.textSecondary),
+                  style: context.typography.caption
+                      .copyWith(color: context.colors.textDisabled),
                 ),
               ),
             ),
           ),
           SettingsCard(children: [
             SettingsTile(
-                compact: true,
                 icon: Icons.logout_rounded,
                 iconColor: context.colors.danger,
                 titleColor: context.colors.danger,
+                titleStyle: context.typography.button
+                    .copyWith(color: context.colors.danger),
                 title: 'تسجيل الخروج',
                 showChevron: false,
                 onTap:
                     _signingOut || widget.onSignOut == null ? null : _signOut),
             SettingsTile(
-                compact: true,
                 icon: Icons.devices_other_outlined,
                 title: 'اخرج من كل الأجهزة',
                 subtitle: 'يقفل حسابك على الجهاز ده وعلى كل جهاز تاني',
@@ -342,31 +334,79 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _buildHeader(BuildContext context) {
     final about = _about;
-    return InkWell(
-      onTap: _openAccount,
-      child: Padding(
-        padding: EdgeInsetsDirectional.fromSTEB(
-          context.spacing.lg,
-          context.spacing.md,
-          context.spacing.lg,
-          context.spacing.sm,
+    // كارت البروفايل: ٩٦ ارتفاع (أفاتار ٦٤ + حشو ١٦ فوق وتحت)، خلفية
+    // accentGoldSubtle وحد accentGoldBorder وظل الكارت العادي.
+    return Padding(
+      padding: EdgeInsetsDirectional.fromSTEB(
+        context.spacing.lg,
+        Space.u12,
+        context.spacing.lg,
+        Space.u16,
+      ),
+      child: Container(
+        decoration: BoxDecoration(
+          color: context.colors.accentGoldSubtle,
+          borderRadius: BorderRadius.circular(Radii.r16),
+          border: Border.all(
+            color: context.colors.accentGoldBorder,
+            width: Sizes.borderWidth,
+          ),
+          boxShadow: context.shadows.card,
         ),
-        child: Row(
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.circular(Radii.r16),
+          child: InkWell(
+            onTap: _openAccount,
+            borderRadius: BorderRadius.circular(Radii.r16),
+            child: Padding(
+              padding: const EdgeInsets.all(Space.u16),
+              child: Row(
           children: <Widget>[
-            UserAvatar(
-              uid: widget.me.id,
-              name: _displayName,
-              path: widget.me.avatarUrl,
-              radius: 34,
+            Stack(
+              clipBehavior: Clip.none,
+              children: <Widget>[
+                UserAvatar(
+                  uid: widget.me.id,
+                  name: _displayName,
+                  path: widget.me.avatarUrl,
+                  radius: Space.u32,
+                ),
+                // شارة الكاميرا جوه الكارت نفسه: الضغط على الكارت بيفتح
+                // الحساب، فمفيش عنصر ميت في النص.
+                PositionedDirectional(
+                  bottom: -Space.u2,
+                  end: -Space.u2,
+                  child: Container(
+                    width: Sizes.iconMd,
+                    height: Sizes.iconMd,
+                    decoration: BoxDecoration(
+                      color: context.colors.card,
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: context.colors.border,
+                        width: Sizes.borderWidth,
+                      ),
+                    ),
+                    child: Icon(
+                      Icons.photo_camera_outlined,
+                      size: Sizes.tickIconState,
+                      color: context.colors.textPrimary,
+                    ),
+                  ),
+                ),
+              ],
             ),
-            SizedBox(width: context.spacing.lg),
+            SizedBox(width: context.spacing.md),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
                   Text(
                     _displayName,
-                    style: context.texts.titleLarge,
+                    style: context.typography.pageTitle.copyWith(
+                      color: context.colors.textPrimary,
+                    ),
                     // على التابلت الاسم الطويل بيلف سطرين بدل ما يتقص.
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
@@ -375,23 +415,135 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   Text(
                     '@$_username',
                     textDirection: TextDirection.ltr,
-                    style: context.texts.bodySmall,
+                    style: context.typography.caption.copyWith(
+                      color: context.colors.textSecondary,
+                    ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
                   if (about != null && about.isNotEmpty)
                     Text(
                       about,
-                      style: context.texts.bodySmall,
+                      style: context.typography.subtitle.copyWith(
+                        color: context.colors.textSecondary,
+                      ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
                 ],
               ),
             ),
-            Icon(Icons.chevron_right, size: 20, color: context.colors.textDisabled,
-                textDirection: TextDirection.rtl),
+            Icon(Icons.chevron_left,
+                textDirection: TextDirection.ltr,
+                size: Sizes.iconMd, color: context.colors.textDisabled),
           ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// بطاقة المطور: معتمدة من صاحب المشروع. خلفية وحد ذهبيين، ومحتوى
+  /// ثابت (لقب ورقم) مش بيتغير مع الحساب.
+  Widget _buildDeveloperCard(BuildContext context) {
+    return Padding(
+      padding: EdgeInsetsDirectional.symmetric(
+        horizontal: Space.u16,
+        vertical: Space.u16,
+      ),
+      child: Container(
+        width: double.infinity,
+        decoration: BoxDecoration(
+          color: context.colors.accentGoldSubtle,
+          borderRadius: BorderRadius.circular(Radii.r16),
+          border: Border.all(
+            color: context.colors.accentGoldBorder,
+            width: Sizes.borderWidth,
+          ),
+        ),
+        // زوايا L مرسومة بالكود (مفيش أصل صورة)، والرسّام ثابت فمفيش
+        // إعادة رسم: RepaintBoundary + shouldRepaint => false.
+        child: RepaintBoundary(
+          child: CustomPaint(
+            painter: _CornerPainter(context.colors.accentGold),
+            child: Padding(
+              padding: const EdgeInsets.all(Space.u16),
+              // Center صريح: المحتوى بيتوسّط أفقيًا في الكارت مهما كانت
+              // قيود العرض اللي جاية من الأب (مش معتمد على tight width).
+              child: Center(
+                child: Column(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: <Widget>[
+            Text(
+              'حقوق التطوير والدعم',
+              style: context.typography.caption.copyWith(
+                color: context.colors.textSecondary,
+              ),
+            ),
+            SizedBox(height: context.spacing.xs),
+            // الأيقونات أيقونات Material مش حروف: الحروف ★/❄/✪ بتطلع
+            // مربع فاضي على أي خط مش فيه الرمز، والأيقونات موجودة في كل
+            // الأجهزة. Semantics بيدّي قارئ الشاشة اللقب بالرموز الأصلية.
+            Semantics(
+              label: '❄✪✦الإمبراطور✦✪❄',
+              excludeSemantics: true,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  for (final icon in <IconData>[
+                    Icons.ac_unit_rounded,
+                    Icons.stars_rounded,
+                    Icons.auto_awesome,
+                  ])
+                    Padding(
+                      padding: EdgeInsetsDirectional.only(end: Space.u2),
+                      child: Icon(
+                        icon,
+                        size: Sizes.iconXs,
+                        color: context.colors.accentGold,
+                      ),
+                    ),
+                  Text(
+                    'الإمبراطور',
+                    style: context.typography.chatTitle.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: context.colors.accentGold,
+                    ),
+                  ),
+                  for (final icon in <IconData>[
+                    Icons.auto_awesome,
+                    Icons.stars_rounded,
+                    Icons.ac_unit_rounded,
+                  ])
+                    Padding(
+                      padding: EdgeInsetsDirectional.only(start: Space.u2),
+                      child: Icon(
+                        icon,
+                        size: Sizes.iconXs,
+                        color: context.colors.accentGold,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            SizedBox(height: context.spacing.xs),
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: Text(
+                '+201120269070', // numerals-lint: ok (رقم تليفون)
+                style: context.typography.subtitle.copyWith(
+                  fontWeight: FontWeight.w600,
+                  color: context.colors.textPrimary,
+                ),
+              ),
+            ),
+          ],
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -407,3 +559,45 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
 // أفاتار الهيدر بقى `UserAvatar` زي البروفايل: صورة الحساب لو موجودة،
 // ونفس أيقونة الشخص لو مفيش — مفيش حرف ولا دايرة مختلفة بين الشاشتين.
+
+/// زوايا L على بطاقة المطور: ذراع 14، سمك 1.2، بلون accentGold.
+///
+/// مرسومة بالكود مش أصل صورة، والرسّام ثابت (`shouldRepaint` بيرجّع false)
+/// فمفيش إعادة رسم مع كل فريم.
+class _CornerPainter extends CustomPainter {
+  const _CornerPainter(this.color);
+
+  final Color color;
+
+  /// طول ذراع الزاوية.
+  static const double _arm = 14;
+
+  /// سمك الخط.
+  static const double _stroke = 1.2; // design-lint: ok (سُمك زاوية L من مواصفة المطور)
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = _stroke
+      ..style = PaintingStyle.stroke;
+    // الزوايا بتترسم جوّه الكارت مش على حافته: الإزاحة أكبر من استدارة
+    // r16 (قوس الاستدارة عند r16 يقرب من 4.7px من الحرف)، فـ12 بتخلّي
+    // القوس جوّه الحد بوضوح.
+    final d = _stroke / 2 + Space.u12;
+    final w = size.width - Space.u12;
+    final h = size.height - Space.u12;
+    // أربع زوايا، كل واحدة ذراعين.
+    canvas.drawLine(Offset(d, d), Offset(d + _arm, d), paint);
+    canvas.drawLine(Offset(d, d), Offset(d, d + _arm), paint);
+    canvas.drawLine(Offset(w - d, d), Offset(w - d - _arm, d), paint);
+    canvas.drawLine(Offset(w - d, d), Offset(w - d, d + _arm), paint);
+    canvas.drawLine(Offset(d, h - d), Offset(d + _arm, h - d), paint);
+    canvas.drawLine(Offset(d, h - d), Offset(d, h - d - _arm), paint);
+    canvas.drawLine(Offset(w - d, h - d), Offset(w - d - _arm, h - d), paint);
+    canvas.drawLine(Offset(w - d, h - d), Offset(w - d, h - d - _arm), paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _CornerPainter oldDelegate) => false;
+}

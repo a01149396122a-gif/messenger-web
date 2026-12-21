@@ -10,6 +10,7 @@ import '../../data/chat_repository.dart';
 import '../auth/invite_code_dialog.dart';
 import '../../widgets/design/app_header.dart';
 import '../../widgets/design/offline_strip.dart';
+import '../../widgets/design/pressable.dart';
 import '../../data/models/app_user.dart';
 import '../../data/models/chat_summary.dart';
 import '../../data/notification_service.dart';
@@ -319,7 +320,7 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
     if (!mounted) return;
     setState(() => _flashChatIds.add(chatId));
     _flashTimer?.cancel();
-    _flashTimer = Timer(context.motion.highlightHold, () {
+    _flashTimer = Timer(context.timing.highlightHold, () {
       if (!mounted) return;
       setState(_flashChatIds.clear);
     });
@@ -1526,7 +1527,7 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
   }
 
   void _showNewChatSheet() {
-    final accent = context.colors.primary;
+    final accent = context.colors.accentGold;
     showAppSheet<void>(
       context: context,
       // آخر بند «مجموعة جديدة» كان بيتقطع على الشاشات القصيرة.
@@ -1535,6 +1536,24 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            // المواصفة: عنوان الشيت dialogTitle.
+            Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(
+                Space.u16,
+                Space.u12,
+                Space.u16,
+                Space.u4,
+              ),
+              child: Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: Text(
+                  'محادثة جديدة',
+                  style: context.typography.dialogTitle.copyWith(
+                    color: context.colors.textPrimary,
+                  ),
+                ),
+              ),
+            ),
             ListTile(
               leading: Icon(Icons.person_add_alt_1, color: accent),
               title: const Text('محادثة جديدة'),
@@ -1562,7 +1581,7 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
                 _startGroup();
               },
             ),
-            SizedBox(height: context.spacing.sm),
+            SizedBox(height: context.spacing.lg),
           ],
         ),
       ),
@@ -1747,8 +1766,11 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
 
     final unread = chat.unreadCount;
     final isMuted = _flags[chat.id]?.muted ?? false;
+    final isPinned = _flags[chat.id]?.pinned ?? false;
 
-    return ListTile(
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: Sizes.listTileMinHeight),
+      child: ListTile(
       onTap: () => _open(chat),
       // وصلت رسالة في المحادثة دي: الصف بيتلوّن بلون الإبراز.
       tileColor: _flashChatIds.contains(chat.id)
@@ -1758,11 +1780,12 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
       onLongPress: () => _showChatActions(chat),
       minVerticalPadding: 0,
       horizontalTitleGap: context.spacing.md,
-      // ارتفاع الصف 76 على الأقل (Sizes.listTileMinHeight): 52 أفاتار +
-      // 2 x 12 حشوة رأسية.
-      contentPadding: EdgeInsetsDirectional.symmetric(
-        horizontal: context.spacing.lg,
-        vertical: context.spacing.md,
+      // المواصفة: fromSTEB(16,10,16,10) وارتفاع 76 على الأقل.
+      contentPadding: const EdgeInsetsDirectional.fromSTEB(
+        Space.u16,
+        Space.u10,
+        Space.u16,
+        Space.u10,
       ),
       // صورة حقيقية للطرف التاني أو للجروب، والافتراضي زي واتساب:
       // أيقونة شخص على سطح الثيم (والجروب: حرفين بلون الاسم).
@@ -1810,9 +1833,18 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
             Padding(
               padding: EdgeInsetsDirectional.only(start: context.spacing.xs),
               child: Icon(
-                Icons.notifications_off_outlined,
-                size: 16,
+                Icons.volume_off_rounded,
+                size: Sizes.iconXs,
                 color: context.colors.textDisabled,
+              ),
+            ),
+          if (isPinned)
+            Padding(
+              padding: EdgeInsetsDirectional.only(start: context.spacing.xs),
+              child: Icon(
+                Icons.push_pin_rounded,
+                size: Sizes.iconXs,
+                color: context.colors.accentGold,
               ),
             ),
           if (unread > 0)
@@ -1878,6 +1910,7 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
         style: texts.bodyMedium?.copyWith(
           color: unread > 0 ? context.colors.textPrimary : context.colors.textSecondary,
         ),
+      ),
       ),
     );
   }
@@ -1946,15 +1979,46 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
         ],
       ),
       // المواصفة: FAB 56 بحواف r16 ولون primary/onPrimary.
-      floatingActionButton: FloatingActionButton(
-        onPressed: _busy ? null : _showNewChatSheet,
-        tooltip: 'محادثة جديدة',
-        backgroundColor: context.colors.primary,
-        foregroundColor: context.colors.onPrimary,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(Radii.r16),
+      // مش FloatingActionButton: الثيم بيحط لون الـFAB
+      // (FloatingActionButtonThemeData)، والتوكنز اللي هنا كانت بتتغلب
+      // فيطلع مربع غامق. عنصر صريح بياخد التوكنز على طول.
+      floatingActionButton: Tooltip(
+        message: 'محادثة جديدة',
+        child: Semantics(
+          button: true,
+          label: 'محادثة جديدة',
+          child: Pressable(
+            enabled: !_busy,
+            scale: 1,
+            child: Material(
+              color: context.colors.card,
+              borderRadius: BorderRadius.circular(Radii.r16),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: _busy ? null : _showNewChatSheet,
+                child: Container(
+                  key: const Key('new_chat_fab'),
+                  width: 56,
+                  height: 56,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(Radii.r16),
+                    border: Border.all(
+                      color: context.colors.accentGoldBorder,
+                      width: Sizes.borderWidth,
+                    ),
+                    // ظل خفيف بس (قرار التصميم): floating مش card.
+                    boxShadow: context.shadows.floating,
+                  ),
+                  child: Icon(
+                    Icons.chat_rounded,
+                    size: Sizes.iconLg,
+                    color: context.colors.accentGold,
+                  ),
+                ),
+              ),
+            ),
+          ),
         ),
-        child: const Icon(Icons.chat_rounded),
       ),
       body: Column(
         children: <Widget>[
@@ -2146,6 +2210,8 @@ class _ChatListScreenState extends State<ChatListScreen> with WidgetsBindingObse
               repository: _statuses,
               me: widget.me,
               refreshTick: _statusTick,
+              // المواصفة: عنوان «شريط الحالات» فوق الشريط.
+              showTitle: true,
             );
           }
           final listIndex = afterCard - trayCount;

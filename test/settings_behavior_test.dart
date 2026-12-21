@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:messenger/features/settings/settings_kit.dart';
 import 'package:messenger/data/app_settings.dart';
 import 'package:messenger/data/auth_service.dart';
 import 'package:messenger/data/chat_wallpaper_store.dart';
@@ -49,7 +50,11 @@ void main() {
         find.text(
             'اختيار «أصحابي» بيشمل بس الناس اللي ضفتهم بنفسك. حتى لو اتكلمت مع حد تاني، مش هيتضاف للقائمة.'),
         findsOneWidget);
+    await tester.ensureVisible(find.text('آخر ظهور'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('آخر ظهور'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('محدش'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('محدش'));
     await tester.pumpAndSettle();
@@ -119,15 +124,23 @@ void main() {
     final repo = FakeRepository()..blocked.add('me');
     await tester.pumpWidget(app(PrivacySettingsScreen(repository: repo)));
     await tester.pumpAndSettle();
-    expect(find.text('1'), findsOneWidget);
+    expect(find.text('١'), findsOneWidget);
+    // صف «المحظورون» آخر الصفحة، فبيقع تحت حدود ٦٠٠px في تست فيوبورت؛
+    // لازم يتظبط في الشاشة قبل الدوس وإلا الدوس بيقع بره الشجرة.
+    await tester.scrollUntilVisible(find.text('المحظورون'), 160);
+    await tester.ensureVisible(find.text('المحظورون'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('المحظورون'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('إلغاء الحظر'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('إلغاء الحظر'));
     await tester.pumpAndSettle();
     expect(repo.blocked, isEmpty);
     await tester.tap(find.byTooltip('رجوع'));
     await tester.pumpAndSettle();
-    expect(find.text('0'), findsOneWidget);
+    // العدّاد بيمر على Ar.number فالصفر بيظهر «٠» مش «0».
+    expect(find.text('٠'), findsOneWidget);
   });
 
   test('default wallpaper keeps existing personal chat background', () async {
@@ -319,7 +332,7 @@ void main() {
     // إعادة فتح الشاشة لازم تعرض اللي محفوظ، مش الافتراضي («الكل»).
     expect(
       find.descendant(
-        of: find.widgetWithText(SettingsTile, 'الحالة'),
+        of: find.widgetWithText(SettingsKitTile, 'الحالة'),
         matching: find.text('محدش'),
       ),
       findsOneWidget,
