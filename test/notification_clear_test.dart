@@ -243,15 +243,15 @@ void main() {
     );
     expect(
       NotificationService.summaryText(chats: 3, messages: 5),
-      '3 محادثات · 5 رسائل جديدة',
+      '٣ محادثات · ٥ رسايل جديدة',
     );
     expect(
       NotificationService.summaryText(chats: 11, messages: 11),
-      '11 محادثة · 11 رسالة جديدة',
+      '١١ محادثة · ١١ رسالة جديدة',
     );
     expect(
       NotificationService.summaryText(chats: 2, messages: 1),
-      'محادثتين · رسالة واحدة جديدة',
+      'محادثتين · رسالة جديدة',
     );
   });
 
