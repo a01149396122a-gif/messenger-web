@@ -40919,6 +40919,8 @@ l=o
 if(l!=null)l.left="0px"
 l=o
 if(l!=null)l.top="0px"
+l=o
+if(l!=null)l["object-fit"]="contain"
 n=A.bRq(p)
 if(n==null)continue
 m=n.style
