@@ -23,13 +23,13 @@
   <title>رسايل</title>
   <link rel="manifest" href="manifest.json">
 
-  <!-- تحميل مسبق: main.dart.js?v=160 أكبر ملف في أول فتح، فبنبدأ تنزيله بدري.
+  <!-- تحميل مسبق: main.dart.js?v=165 أكبر ملف في أول فتح، فبنبدأ تنزيله بدري.
        canvaskit نفسه بييجي من gstatic (tool/deploy_web.sh بيمسح النسخة
        المحلية من الموقع)، فالـpreload القديم بتاع canvaskit/canvaskit.wasm
        كان بيروح 404 على الموقع الحقيقي — طلب زيادة من غير فايدة. بدله
        preconnect لنفس السيرفر اللي بيجيب canvaskit، عشان الـTLS يبقى
        جاهز قبل الطلب. -->
-  <link rel="preload" href="main.dart.js?v=160" as="script">
+  <link rel="preload" href="main.dart.js?v=165" as="script">
   <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
 
   <style>
@@ -161,7 +161,7 @@
     }());
   </script>
 
-  <script src="flutter_bootstrap.js?v=160" async></script>
+  <script src="flutter_bootstrap.js?v=165" async></script>
 
   <!-- PWA: service worker (network-first) so the app installs and works
        offline without breaking the "no stale bundle" rule above. -->
