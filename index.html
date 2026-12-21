@@ -19,15 +19,21 @@
   <link rel="manifest" href="manifest.json">
 
   <!-- تحميل مسبق: الاتنين دول أكبر ملفين في أول فتح. بدونهم التحميل بيمشي
-       واحد ورا التاني (main.dart.js?v=97 الأول وبعده canvaskit)، وده بيضاعف
+       واحد ورا التاني (main.dart.js?v=98 الأول وبعده canvaskit)، وده بيضاعف
        وقت الانتظار على شبكة بطيئة. -->
-  <link rel="preload" href="main.dart.js?v=97" as="script">
+  <link rel="preload" href="main.dart.js?v=98" as="script">
   <link rel="preload" href="canvaskit/canvaskit.wasm" as="fetch" type="application/wasm">
 
   <style>
     /* شاشة تحميل فورية من HTML: بترسم قبل ما أي حاجة من Flutter تنزل.
        نفس لون التطبيق الداكن عشان مفيش وميض أبيض. */
     :root { color-scheme: dark; }
+    /* خطوط النظام كسلسلة بديلة: لو خط عربي مش جاهز على الجهاز، المتصفح
+       ينزل لأقرب خط فيه عربي بدل ما يعرض مربعات. */
+    html, body {
+      font-family: system-ui, "Segoe UI", Tahoma, Arial, "Noto Sans Arabic",
+        "Noto Naskh Arabic", sans-serif;
+    }
     html, body {
       margin: 0; padding: 0; height: 100%;
       /* التطبيق كله جوه كانفس واحد، والصفحة نفسها مش محتاجة تسكرول. ولما
@@ -141,6 +147,6 @@
     }());
   </script>
 
-  <script src="flutter_bootstrap.js?v=97" async></script>
+  <script src="flutter_bootstrap.js?v=98" async></script>
 </body>
 </html>
