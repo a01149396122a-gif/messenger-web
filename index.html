@@ -24,9 +24,9 @@
   <link rel="manifest" href="manifest.json">
 
   <!-- تحميل مسبق: الاتنين دول أكبر ملفين في أول فتح. بدونهم التحميل بيمشي
-       واحد ورا التاني (main.dart.js?v=141 الأول وبعده canvaskit)، وده بيضاعف
+       واحد ورا التاني (main.dart.js?v=142 الأول وبعده canvaskit)، وده بيضاعف
        وقت الانتظار على شبكة بطيئة. -->
-  <link rel="preload" href="main.dart.js?v=141" as="script">
+  <link rel="preload" href="main.dart.js?v=142" as="script">
   <link rel="preload" href="canvaskit/canvaskit.wasm" as="fetch" type="application/wasm">
 
   <style>
@@ -158,7 +158,7 @@
     }());
   </script>
 
-  <script src="flutter_bootstrap.js?v=141" async></script>
+  <script src="flutter_bootstrap.js?v=142" async></script>
 
   <!-- PWA: service worker (network-first) so the app installs and works
        offline without breaking the "no stale bundle" rule above. -->
@@ -169,6 +169,5 @@
       });
     }
   </script>
-
 </body>
 </html>
