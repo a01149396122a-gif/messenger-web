@@ -1,0 +1,87 @@
+name: apk-build
+
+# بيبني الـAPK من الكود الخاص على runner عام (دقايق مجانية للمستودعات العامة).
+# بيرجّع الناتج release asset في المستودع الخاص، مش هنا.
+on:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Runner probe
+        run: |
+          echo "runner ok"
+          uname -a
+
+      - name: Checkout private source
+        env:
+          SRC_TOKEN: ${{ secrets.MESSENGER_TOKEN }}
+        run: |
+          if [ -z "$SRC_TOKEN" ]; then
+            echo "MESSENGER_TOKEN secret is not set"
+            exit 1
+          fi
+          git clone --depth 1 --branch main "https://x-access-token:${SRC_TOKEN}@github.com/a01149396122a-gif/messenger.git" src
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+
+      - name: Signing (optional)
+        working-directory: src
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > android/app/upload-keystore.jks
+            {
+              echo "storePassword=$STORE_PASSWORD"
+              echo "keyPassword=${KEY_PASSWORD:-$STORE_PASSWORD}"
+              echo "keyAlias=${KEY_ALIAS:-upload}"
+              echo "storeFile=upload-keystore.jks"
+            } > android/key.properties
+            echo "signed with upload keystore"
+          else
+            echo "no keystore secret - debug-signed release"
+          fi
+
+      - name: Pub get
+        working-directory: src
+        run: flutter pub get
+
+      - name: Build arm64 APK
+        working-directory: src
+        run: flutter build apk --release --target-platform android-arm64
+
+      - name: Publish to private repo
+        env:
+          SRC_TOKEN: ${{ secrets.MESSENGER_TOKEN }}
+        run: |
+          F=src/build/app/outputs/flutter-apk/app-release.apk
+          ls -l "$F"
+          sha256sum "$F"
+          VER=$(sed -n 's/^version: //p' src/pubspec.yaml)
+          echo "version: $VER"
+          TAG="apk-$(date -u +%Y%m%d-%H%M)"
+          API=https://api.github.com/repos/a01149396122a-gif/messenger
+          REL=$(curl -sS -X POST -H "Authorization: Bearer $SRC_TOKEN" -H 'Accept: application/vnd.github+json' \
+            -d "{\"tag_name\":\"$TAG\",\"name\":\"APK $VER\",\"body\":\"version $VER arm64\"}" \
+            "$API/releases")
+          UPLOAD=$(echo "$REL" | sed -n 's/.*"upload_url": *"\([^"]*\)".*/\1/p' | sed 's/{.*}//')
+          echo "upload endpoint: $UPLOAD"
+          curl -sS -X POST -H "Authorization: Bearer $SRC_TOKEN" \
+            -H 'Content-Type: application/vnd.android.package-archive' \
+            --data-binary @"$F" "$UPLOAD?name=app-release-$VER.apk" -o /tmp/up.json
+          grep -o '"browser_download_url": *"[^"]*"' /tmp/up.json | head -2
+          grep -o '"message": *"[^"]*"' /tmp/up.json | head -2
