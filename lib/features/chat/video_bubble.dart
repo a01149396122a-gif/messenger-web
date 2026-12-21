@@ -1,0 +1,735 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/material.dart';
+import 'package:video_player/video_player.dart';
+
+import '../../data/auto_download_settings.dart';
+import '../../data/media_cache.dart';
+import '../../data/media_download_preferences.dart';
+import '../../data/media_service.dart';
+import '../../data/models/message.dart';
+import '../../data/video_backfill.dart';
+import '../../theme/design_tokens.dart';
+import '../../widgets/platform_view_slot.dart';
+import '../../widgets/video_surface.dart';
+import 'cached_media_image.dart';
+import 'video_player_screen.dart';
+import '../../design/numerals.dart';
+
+/// مشغل الفيديو النشط — واحد بس في الوقت نفسه.
+///
+/// لما المستخدم يشغّل فيديو تاني، الأول بيقف ويتشال من الذاكرة (المتحكم
+/// بيتعمله dispose، فالجهاز مش بيفضل ماسك ديكودر مش مستخدم). وقفل الشات
+/// بينضّف الكل.
+class VideoPlayback {
+  VideoPlayback._();
+
+  static final VideoPlayback instance = VideoPlayback._();
+
+  /// الـ id بتاع الرسالة اللي بتتشغل دلوقتي، أو null.
+  final ValueNotifier<String?> active = ValueNotifier<String?>(null);
+
+  /// الـ id اللي فاتح مشغّل كامل الشاشة دلوقتي (أو null).
+  ///
+  /// الفقاعة بتوقف نفسها وقتها وبتكمّل من نفس اللحظة لما المشغل يتقفل —
+  /// من غير كده كان بيبقى فيه صوتين شغالين في نفس الوقت.
+  final ValueNotifier<String?> expanded = ValueNotifier<String?>(null);
+
+  void play(String messageId) {
+    if (active.value != messageId) active.value = messageId;
+  }
+
+  void stop(String messageId) {
+    if (active.value == messageId) active.value = null;
+  }
+
+  void stopAll() {
+    active.value = null;
+  }
+}
+
+/// فقاعة فيديو: صورة مصغرة وشارة تشغيل، والضغط بيشغّل الفيديو **جوّه
+/// الفقاعة**. زرار التوسيع في الركن بيفتح مشغّل كامل الشاشة.
+///
+/// الصورة المصغرة ملف منفصل اترفع مع الفيديو، فبتظهر فورًا من الكاش من غير
+/// ما الفيديو نفسه ينزل. أول ما المستخدم يدوس، الفيديو بيتنزّل بتيار على
+/// القرص (كاش الميديا) وبعدين بيتشغل من الملف — يعني إعادة التشغيل بعد كده
+/// من غير نت.
+class VideoBubble extends StatefulWidget {
+  const VideoBubble({
+    super.key,
+    required this.message,
+    this.maxWidth = 220,
+    this.resolveMessage,
+  });
+
+  final ChatMessage message;
+  final double maxWidth;
+
+  /// بترجّع الرسالة كاملة من الداتابيز لو النسخة اللي في الواجهة ناقصة.
+  ///
+  /// الرسالة ممكن توصل من كاش قديم أو بث ناقص من غير `metadata`، والصف
+  /// نفسه سليم. من غير ده الفقاعة بتقول «جرّب تاني» على فيديو شغال.
+  final Future<ChatMessage?> Function()? resolveMessage;
+
+  @override
+  State<VideoBubble> createState() => _VideoBubbleState();
+}
+
+class _VideoBubbleState extends State<VideoBubble>
+ {
+  /// سقف انتظار تجهيز المشغل — زمن فريمات حقيقي، من غير أي Timer.
+  ///
+  /// من غير السقف ده، شبكة واقفة = سبينر بيلف للأبد. وبنقيسه من
+  /// `currentSystemFrameTimeStamp` (زمن حقيقي) مش بعدد الفريمات، عشان
+  /// معدل الشاشة ما يغيّرش المهلة، ومفيش Timer يفضل معلّق بعد إغلاق الشاشة.
+  static const Duration _localFileTimeout =
+      Duration(seconds: 60); // design-lint: ok (مهلة شبكة، مش حركة)
+
+  bool _loadWatchdog = false;
+  Duration? _loadStartedAt;
+
+  /// مراقب التحميل: بيمشي مع الفريمات اللي السبينر بيرسمها، ولو عدّى
+  /// السقف بيسيب حالة التحميل ويعرض «جرّب تاني».
+  void _watchLoading() {
+    if (_loadWatchdog) return;
+    _loadWatchdog = true;
+    final binding = WidgetsBinding.instance;
+    _loadStartedAt ??= binding.currentSystemFrameTimeStamp;
+    void step() {
+      if (!mounted) return;
+      if (!_loading) {
+        _loadWatchdog = false;
+        _loadStartedAt = null;
+        return;
+      }
+      final started = _loadStartedAt;
+      if (started != null &&
+          binding.currentSystemFrameTimeStamp - started >= _localFileTimeout) {
+        _loadWatchdog = false;
+        _loadStartedAt = null;
+        setState(() {
+          _loading = false;
+          _failed = true;
+        });
+        return;
+      }
+      binding.addPostFrameCallback((_) => step());
+    }
+
+    binding.addPostFrameCallback((_) => step());
+  }
+
+  VideoPlayerController? _controller;
+  bool _loading = false;
+  bool _failed = false;
+  bool _muted = false;
+  bool _resumeAfterExpand = false;
+  bool _mutedBeforeExpand = false;
+  String? _activeId;
+  ChatMessage? _repaired;
+  bool _repairTried = false;
+  VideoBackfill? _backfill;
+  bool _backfillTried = false;
+  bool _backfillLoading = false;
+
+  /// الرسالة اللي بنعرضها: الأصل، أو النسخة الكاملة من الداتابيز لو
+  /// الأصل كان ناقص.
+  ChatMessage get _msg => _repaired ?? widget.message;
+
+  String get _id => widget.message.id;
+
+  @override
+  void initState() {
+    super.initState();
+    _activeId = VideoPlayback.instance.active.value;
+    VideoPlayback.instance.active.addListener(_onActiveChanged);
+    VideoPlayback.instance.expanded.addListener(_onExpandedChanged);
+    if (_activeId == _id) unawaited(_start());
+    // مسار ناقص أو مصغرة ناقصة (نسخة كاش قديمة): بنقرا الصف مرة واحدة
+    // وقت العرض نفسه، مش بس عند فتح الشات — عشان الفقاعة تتصلّح من أول
+    // فتح من غير ما نستنى reload.
+    if (_msg.attachmentPath == null || (_msg.thumbnailPath ?? '').isEmpty) {
+      unawaited(_repair());
+    }
+    if ((_msg.thumbnailPath ?? '').isEmpty) unawaited(_backfillThumb());
+  }
+
+  @override
+  void dispose() {
+    VideoPlayback.instance.active.removeListener(_onActiveChanged);
+    VideoPlayback.instance.expanded.removeListener(_onExpandedChanged);
+    // الفقاعة خرجت من الشاشة (سكرول أو قفل الشات): الفيديو يقف.
+    VideoPlayback.instance.stop(_id);
+    _disposeController();
+    super.dispose();
+  }
+
+  /// بتحاول تجيب مسار المرفق من الصف الحقيقي في الداتابيز.
+  Future<void> _repair() async {
+    final resolve = widget.resolveMessage;
+    if (resolve == null || _repairTried) return;
+    _repairTried = true;
+    final full = await resolve();
+    if (!mounted || full == null || full.attachmentPath == null) return;
+    // لو مفيش جديد فعلًا، ما نعملش setState على الفاضي.
+    if ((full.thumbnailPath ?? '').isEmpty &&
+        (_msg.thumbnailPath ?? '').isEmpty &&
+        full.videoDurationMs <= _msg.videoDurationMs) {
+      return;
+    }
+    setState(() => _repaired = full);
+    // لو المستخدم كان داس تشغيل والفيديو فشل، بنجرّب تاني بالمسار الصح.
+    if (_failed) {
+      setState(() => _failed = false);
+      unawaited(_start());
+    }
+  }
+
+  /// الرسالة قديمة ومصغرتها ما اتولدتش وقت الرفع: بنطلّع الفريم والمدة من
+  /// الفيديو نفسه مرة واحدة، ونعرضهم من الذاكرة (مفيش كتابة في الداتابيز).
+  Future<void> _backfillThumb() async {
+    if (_backfillTried) return;
+    _backfillTried = true;
+    final path = _msg.attachmentPath;
+    if (path == null || path.isEmpty) return;
+    // المصغرة بتتعمل من الفيديو نفسه، يعني تنزيل كامل من غير ما المستخدم
+    // يدوس. لو «الفيديو» مقفول في التنزيل التلقائي، بنسيب الفقاعة بمربع
+    // وشارة تشغيل، والفيديو بيتنزّل لما يدوس تشغيل (ده إذن صريح).
+    if (!await MediaDownloadPreferences.instance.permits(MediaKind.video)) {
+      return;
+    }
+    if (!mounted) return;
+    // مؤشر من أول لحظة: التنزيل والفحص بياخدوا ثواني، ومن غير مؤشر الفقاعة
+    // بتبان كأن التطبيق واقف.
+    setState(() => _backfillLoading = true);
+    final result = await VideoBackfillService.instance.forPath(
+      path,
+      sizeBytes: _msg.attachmentSize,
+    );
+    if (!mounted) return;
+    setState(() {
+      _backfillLoading = false;
+      if (result != null && !result.isEmpty) _backfill = result;
+    });
+  }
+
+  void _onActiveChanged() {
+    final active = VideoPlayback.instance.active.value;
+    if (active == _activeId) return;
+    _activeId = active;
+    if (!mounted) return;
+    if (active == _id) {
+      unawaited(_start());
+    } else {
+      _disposeController();
+      if (mounted) setState(() {});
+    }
+  }
+
+  /// المشغّل الكامل اتفتح على نفس الفيديو: نوقف الفقاعة **ونكتمها** (عشان
+  /// يبقى مستحيل يطلع صوتين)، ونرجّع الحالة زي ما كانت لما يتقفل.
+  void _onExpandedChanged() {
+    final controller = _controller;
+    if (controller == null) return;
+    if (VideoPlayback.instance.expanded.value == _id) {
+      _resumeAfterExpand = controller.value.isPlaying;
+      _mutedBeforeExpand = _muted || controller.value.volume == 0;
+      unawaited(controller.pause());
+      unawaited(controller.setVolume(0));
+    } else {
+      if (!_mutedBeforeExpand) unawaited(controller.setVolume(1));
+      if (_resumeAfterExpand) {
+        _resumeAfterExpand = false;
+        unawaited(controller.play());
+      }
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _disposeController() {
+    final controller = _controller;
+    _controller = null;
+    if (controller != null) {
+      controller.removeListener(_onTick);
+      unawaited(controller.dispose());
+    }
+    _loading = false;
+  }
+
+  void _onTick() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _start() async {
+    if (_controller != null || _loading) return;
+    var path = _msg.attachmentPath;
+    if (path == null || path.isEmpty) {
+      // الرسالة نفسها ناقصة: بنقرا الصف مرة واحدة قبل ما نقول «فشل».
+      await _repair();
+      if (!mounted) return;
+      path = _msg.attachmentPath;
+      if (path == null || path.isEmpty) {
+        setState(() => _failed = true);
+        return;
+      }
+    }
+    setState(() {
+      _loading = true;
+      _failed = false;
+    });
+    _watchLoading();
+    try {
+      final VideoPlayerController controller;
+      if (kIsWeb) {
+        // الويب: مفيش كاش على القرص، بنشغّل من لينك موقّع.
+        final url = await MediaService.instance.signedUrl(path);
+        if (url == null || url.isEmpty) {
+          if (!mounted) return;
+          setState(() {
+            _loading = false;
+            _failed = true;
+          });
+          return;
+        }
+        controller = VideoPlayerController.networkUrl(Uri.parse(url));
+      } else {
+        final file = await MediaCache.instance.getStreamed(path);
+        if (file == null || !await file.exists()) {
+          if (!mounted) return;
+          setState(() {
+            _loading = false;
+            _failed = true;
+          });
+          return;
+        }
+        controller = VideoPlayerController.file(file);
+      }
+      await controller.initialize();
+      await controller.setLooping(false);
+      await controller.setVolume(_muted ? 0 : 1);
+      if (!mounted || _activeId != _id) {
+        await controller.dispose();
+        return;
+      }
+      controller.addListener(_onTick);
+      setState(() {
+        _controller = controller;
+        _loading = false;
+      });
+      // على الويب بنثبّت مكان الـslot بعد ما العنصر يترسم.
+      WidgetsBinding.instance.addPostFrameCallback((_) => pinPlatformViewSlot());
+      if (VideoPlayback.instance.expanded.value == _id) {
+        // الشاشة الكاملة مفتوحة على نفس الفيديو: الفقاعة تفضل ساكتة وواقفة.
+        await controller.setVolume(0);
+        await controller.pause();
+        _resumeAfterExpand = true;
+        return;
+      }
+      await controller.play();
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _failed = true;
+      });
+    }
+  }
+
+  void _togglePlay() {
+    final controller = _controller;
+    if (controller == null) return;
+    if (controller.value.isPlaying) {
+      unawaited(controller.pause());
+    } else {
+      if (controller.value.position >= controller.value.duration) {
+        unawaited(controller.seekTo(Duration.zero));
+      }
+      unawaited(controller.play());
+    }
+    setState(() {});
+  }
+
+  void _retry() {
+    _disposeController();
+    setState(() => _failed = false);
+    unawaited(_start());
+  }
+
+  String _clock(Duration value) {
+    final total = value.inSeconds;
+    final minutes = (total ~/ 60).toString();
+    final seconds = (total % 60).toString().padLeft(2, '0');
+    return Ar.digits('$minutes:$seconds');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.colors;
+    final width = widget.maxWidth;
+    final height = width * 9 / 16;
+
+    if (widget.message.mediaExpired) {
+      return Container(
+        width: width,
+        padding: EdgeInsets.symmetric(
+          horizontal: context.spacing.md,
+          vertical: context.spacing.md,
+        ),
+        decoration: BoxDecoration(
+          color: colors.card,
+          borderRadius: BorderRadius.circular(context.radii.lg),
+          border: Border.all(color: colors.border),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(Icons.videocam_off_outlined, size: 18, color: colors.textSecondary),
+            SizedBox(width: context.spacing.sm),
+            Flexible(
+              child: Text(
+                'الفيديو ده اتشال لتوفير المساحة',
+                style: context.typography.meta.copyWith(color: colors.textSecondary),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final controller = _controller;
+    final Widget body;
+    if (controller != null && controller.value.isInitialized) {
+      body = _playing(controller, width);
+    } else if (_loading) {
+      // بنجهّز المشغل: الفريم والشارة بيفضلوا زي ما هما، ودايرة تحميل
+      // فوقهم — بدل ما المصغرة تختفي ويطلع نص.
+      body = Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          _idle(width, height),
+          IgnorePointer(
+            child: Container(
+              color: colors.mediaScrimSoft,
+              alignment: Alignment.center,
+              child: SizedBox(
+                height: 26,
+                width: 26,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: colors.onMedia,
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+    } else if (_failed) {
+      body = _placeholder(
+        width,
+        height,
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: <Widget>[
+            Icon(Icons.videocam_off_outlined, size: 24, color: colors.onMediaDim),
+            TextButton(
+              onPressed: _retry,
+              child: Text(
+                'جرّب تاني',
+                style: context.typography.meta.copyWith(color: colors.onMedia),
+              ),
+            ),
+          ],
+        ),
+      );
+    } else {
+      body = _idle(width, height);
+    }
+
+    // على الويب مفيش قص: ClipRRect حوالين عنصر الفيديو بيكسر مكانه.
+    if (kIsWeb) return body;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(Radii.r10),
+      child: body,
+    );
+  }
+
+  /// بديل الفقاعة لما مفيش مصغرة (أو فشلت): شغّل + المدة على خلفية الميديا.
+  Widget _noThumbFallback(int seconds, {bool loading = false}) {
+    final colors = context.colors;
+    return Container(
+      color: colors.mediaScrim,
+      alignment: Alignment.center,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(Icons.play_arrow_rounded, color: colors.onMedia, size: 36),
+          if (loading)
+            Padding(
+              padding: const EdgeInsets.only(top: Space.u6),
+              child: SizedBox(
+                height: 16,
+                width: 16,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: colors.onMedia,
+                ),
+              ),
+            )
+          else if (seconds > 0)
+            Text(
+              _clock(Duration(seconds: seconds)),
+              style: context.typography.meta.copyWith(color: colors.onMedia),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// صورة مصغرة + شارة تشغيل + المدة + زرار توسيع.
+  ///
+  /// لو مفيش مصغرة (رسالة قديمة اترفعت قبل ما المصغرة تتولد) بنعرض
+  /// «شغّل + المدة» على خلفية الميديا — مش مربع أسود فاضي.
+  Widget _idle(double width, double height) {
+    final colors = context.colors;
+    final thumb = _msg.thumbnailPath;
+    final bytes = _backfill?.thumbnail;
+    final seconds = _msg.videoSeconds > 0
+        ? _msg.videoSeconds
+        : (_backfill?.duration?.inSeconds ?? 0);
+    final hasThumb = (thumb != null && thumb.isNotEmpty) || bytes != null;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => VideoPlayback.instance.play(_id),
+      child: SizedBox(
+        width: width,
+        height: height,
+        child: Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            if (bytes != null)
+              Image.memory(
+                bytes,
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+                errorBuilder: (_, __, ___) => _noThumbFallback(seconds),
+              )
+            else if (hasThumb)
+              CachedMediaImage(
+                path: thumb!,
+                fit: BoxFit.cover,
+                // الصورة لسه بتتحمّل: نفس مؤشر التحميل، تحت شارة التشغيل
+                // بالظبط، بدل مستطيل مسطّح فيه المدة بس.
+                placeholder: Container(
+                  color: colors.mediaScrimSoft,
+                  alignment: const Alignment(0, 0.62),
+                  child: SizedBox(
+                    height: 16,
+                    width: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: colors.onMedia,
+                    ),
+                  ),
+                ),
+                // مصغرة مش قادرة تتحمّل: بديل نظيف بدل مربع مسطّح فاضي.
+                errorWidget: _noThumbFallback(seconds),
+              )
+            else
+              _noThumbFallback(seconds, loading: _backfillLoading),
+            if (hasThumb)
+              Center(
+                child: Container(
+                  height: 44,
+                  width: 44,
+                  decoration: BoxDecoration(
+                    color: colors.mediaScrimStrong,
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(
+                    Icons.play_arrow_rounded,
+                    color: colors.onMedia,
+                    size: 28,
+                  ),
+                ),
+              ),
+            if (seconds > 0 && hasThumb)
+              PositionedDirectional(
+                bottom: 6,
+                start: 6,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: Space.u6, vertical: Space.u2),
+                  decoration: BoxDecoration(
+                    color: colors.mediaScrimStrong,
+                    borderRadius: BorderRadius.circular(Radii.r4),
+                  ),
+                  child: Text(
+                    _clock(Duration(seconds: seconds)),
+                    style: context.typography.meta.copyWith(color: colors.onMedia),
+                  ),
+                ),
+              ),
+            PositionedDirectional(
+              top: 4,
+              end: 4,
+              child: _expandButton(),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// الفيديو شغال جوّه الفقاعة: صورة + شريط تحكم بسيط.
+  Widget _playing(VideoPlayerController controller, double width) {
+    final colors = context.colors;
+    final value = controller.value;
+    final ratio = value.aspectRatio == 0 ? 16 / 9 : value.aspectRatio;
+    const maxHeight = 320.0;
+    final videoWidth = maxHeight * ratio < width ? maxHeight * ratio : width;
+    final videoHeight = videoWidth / ratio;
+    return SizedBox(
+      width: width,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          if (kIsWeb)
+            VideoSurface(
+              controller: controller,
+              width: videoWidth,
+              height: videoHeight,
+            )
+          else
+            GestureDetector(
+              onTap: _togglePlay,
+              child: AspectRatio(
+                aspectRatio: ratio,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    VideoPlayer(controller),
+                    if (!value.isPlaying)
+                      Center(
+                        child: Container(
+                          height: 44,
+                          width: 44,
+                          decoration: BoxDecoration(
+                            color: colors.mediaScrim,
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(
+                            Icons.play_arrow_rounded,
+                            semanticLabel: 'تشغيل الفيديو',
+                            color: colors.onMedia,
+                            size: 28,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          Container(
+            color: colors.mediaScrim,
+            padding: const EdgeInsets.symmetric(horizontal: Space.u4),
+            child: Row(
+              children: <Widget>[
+                IconButton(
+                  onPressed: _togglePlay,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                  iconSize: 20,
+                  color: colors.onMedia,
+                  tooltip: value.isPlaying ? 'إيقاف' : 'تشغيل',
+                  icon: Icon(
+                    value.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                  ),
+                ),
+                Expanded(
+                  child: Text(
+                    '${_clock(value.position)} من ${_clock(value.duration)}',
+                    style: context.typography.meta.copyWith(color: colors.onMediaDim),
+                  ),
+                ),
+                IconButton(
+                  onPressed: () {
+                    _muted = !_muted;
+                    unawaited(controller.setVolume(_muted ? 0 : 1));
+                    setState(() {});
+                  },
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                  iconSize: 18,
+                  color: colors.onMedia,
+                  tooltip: _muted ? 'تشغيل الصوت' : 'كتم الصوت',
+                  icon: Icon(
+                    _muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+                  ),
+                ),
+                _expandButton(),
+                  // 48×48 زي عارض الصور + tooltip + Semantics: كان 30×30
+                  // من غير اسم لقارئ الشاشة.
+                  Semantics(
+                    button: true,
+                    label: 'إغلاق الفيديو',
+                    child: SizedBox(
+                      width: 48,
+                      height: 48,
+                      child: IconButton(
+                        onPressed: () => VideoPlayback.instance.stop(_id),
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints.tightFor(
+                          width: 48,
+                          height: 48,
+                        ),
+                        iconSize: 22,
+                        color: context.colors.onMedia,
+                        tooltip: 'إغلاق',
+                        icon: const Icon(Icons.close_rounded),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _expandButton() {
+    final colors = context.colors;
+    return Semantics(
+      button: true,
+      label: 'تكبير الفيديو',
+      child: InkWell(
+        onTap: () => showVideoPlayer(context, _msg),
+        borderRadius: BorderRadius.circular(Radii.r6),
+        child: Container(
+          padding: const EdgeInsets.all(Space.u4),
+          decoration: BoxDecoration(
+            color: colors.mediaScrim,
+            borderRadius: BorderRadius.circular(Radii.r6),
+          ),
+          child: Icon(
+            Icons.open_in_full_rounded,
+            size: 16,
+            color: colors.onMedia,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _placeholder(double width, double height, {required Widget child}) {
+    return SizedBox(
+      width: width,
+      height: height,
+      child: DecoratedBox(
+        decoration: BoxDecoration(color: context.colors.mediaScrim),
+        child: Center(child: child),
+      ),
+    );
+  }
+}

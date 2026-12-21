@@ -1,0 +1,311 @@
+/// أدوار العضو في المحادثة.
+enum ChatRole { owner, admin, member, reader }
+
+ChatRole roleFromString(String? value) {
+  switch (value) {
+    case 'owner':
+      return ChatRole.owner;
+    case 'admin':
+      return ChatRole.admin;
+    case 'reader':
+      return ChatRole.reader;
+    default:
+      return ChatRole.member;
+  }
+}
+
+/// الاسم اللي بيتخزن في الكاش (نفس القيم اللي جاية من السيرفر).
+String roleToString(ChatRole role) => role.name;
+
+String roleToArabic(ChatRole role) {
+  switch (role) {
+    case ChatRole.owner:
+      return 'مالك';
+    case ChatRole.admin:
+      return 'أدمن';
+    case ChatRole.member:
+      return 'عضو';
+    case ChatRole.reader:
+      return 'قارئ';
+  }
+}
+
+/// عدد أعضاء الجروب بالعربي: «عضو واحد» / «عضوان» / «5 أعضاء».
+///
+/// العربي مالوش «1 أعضاء»، والعدد ده في هيدر كل جروب وفي شاشة معلوماتها
+/// فالعيب بيبان فورًا.
+String groupMembersLabel(int count) => switch (count) {
+      1 => 'عضو واحد',
+      2 => 'عضوان',
+      final n => '$n أعضاء',
+    };
+
+enum ChatType { direct, group }
+
+class ChatMemberInfo {
+  const ChatMemberInfo({
+    required this.userId,
+    required this.role,
+    required this.username,
+    required this.displayName,
+    this.avatarUrl,
+    this.lastReadSeq = 0,
+  });
+
+  final String userId;
+  final ChatRole role;
+  final String username;
+  final String displayName;
+
+  /// مسار صورة البروفايل (`avatar/<uid>/<file>`) أو null.
+  final String? avatarUrl;
+
+  /// آخر رسالة العضو ده قرأها — منها بنعرف علامة "تمت القراءة".
+  final int lastReadSeq;
+
+  static String? _nonEmpty(Object? value) {
+    if (value is! String || value.isEmpty) return null;
+    return value;
+  }
+
+  Map<String, dynamic> toMap() => <String, dynamic>{
+        'user_id': userId,
+        'role': roleToString(role),
+        'username': username,
+        'display_name': displayName,
+        if (avatarUrl != null) 'avatar_url': avatarUrl,
+        'last_read_seq': lastReadSeq,
+      };
+
+  factory ChatMemberInfo.fromMap(Map<String, dynamic> map) => ChatMemberInfo(
+        userId: map['user_id'] as String,
+        role: roleFromString(map['role'] as String?),
+        username: (map['username'] as String?) ?? '',
+        displayName: (map['display_name'] as String?) ?? '',
+        avatarUrl: _nonEmpty(map['avatar_url']),
+        lastReadSeq: (map['last_read_seq'] as num?)?.toInt() ?? 0,
+      );
+}
+
+/// صف من الـ view chat_list.
+/// الاسم اللي بيظهر مكان أي حساب اتحذف.
+const String deletedAccountLabel = 'حساب محذوف';
+
+class ChatSummary {
+  const ChatSummary({
+    required this.id,
+    required this.type,
+    required this.title,
+    required this.members,
+    required this.myRole,
+    required this.seq,
+    this.lastMessageText = '',
+    this.lastMessageAt,
+    this.lastSenderId,
+    this.myLastReadSeq = 0,
+    this.unreadCount = 0,
+    this.photoUrl,
+    this.disappearingSeconds = 0,
+  });
+
+  final String id;
+  final ChatType type;
+  final String title;
+  final List<ChatMemberInfo> members;
+  final ChatRole myRole;
+  final int seq;
+  final String lastMessageText;
+  final DateTime? lastMessageAt;
+  final String? lastSenderId;
+
+  /// آخر رسالة أنا قرأتها في المحادثة دي.
+  final int myLastReadSeq;
+
+  /// عدد غير المقروء — جاي محسوب من السيرفر (seq المحادثة ناقص آخر قراءة).
+  final int unreadCount;
+
+  /// مسار صورة المجموعة جوه الباكت (مش لينك) — بيتحوّل للينك موقّع عند العرض.
+  final String? photoUrl;
+
+  /// إعداد الرسائل المختفية في المحادثة: 0 / 86400 / 604800.
+  final int disappearingSeconds;
+
+  /// الرسائل بتختفي في المحادثة دي؟
+  bool get disappearing => disappearingSeconds > 0;
+
+  bool get isGroup => type == ChatType.group;
+
+  /// نسخة معدّلة من الصف من غير رجوع للسيرفر: القايمة بتحدّث
+  /// «مقروء» أو «مكتوم» في مكانها بدل ما تعيد تحميل كل حاجة.
+  ChatSummary copyWith({
+    String? title,
+    int? seq,
+    String? lastMessageText,
+    DateTime? lastMessageAt,
+    int? myLastReadSeq,
+    int? unreadCount,
+    String? photoUrl,
+    int? disappearingSeconds,
+  }) => ChatSummary(
+        id: id,
+        type: type,
+        title: title ?? this.title,
+        members: members,
+        myRole: myRole,
+        seq: seq ?? this.seq,
+        lastMessageText: lastMessageText ?? this.lastMessageText,
+        lastMessageAt: lastMessageAt ?? this.lastMessageAt,
+        lastSenderId: lastSenderId,
+        myLastReadSeq: myLastReadSeq ?? this.myLastReadSeq,
+        unreadCount: unreadCount ?? this.unreadCount,
+        photoUrl: photoUrl ?? this.photoUrl,
+        disappearingSeconds: disappearingSeconds ?? this.disappearingSeconds,
+      );
+
+  bool get canWrite => myRole != ChatRole.reader;
+  bool get isAdmin => myRole == ChatRole.owner || myRole == ChatRole.admin;
+
+  List<String> get memberIds => members.map((m) => m.userId).toList();
+
+  ChatMemberInfo? memberById(String uid) {
+    for (final m in members) {
+      if (m.userId == uid) return m;
+    }
+    return null;
+  }
+
+  /// صاحب المحادثة في الفردية (الطرف التاني)، أو null لو مش موجود.
+  String? otherUid(String myUid) {
+    if (type == ChatType.group) return null;
+    for (final m in members) {
+      if (m.userId != myUid) return m.userId;
+    }
+    return null;
+  }
+
+  /// صورة العضو (مسار تخزين) أو null.
+  String? avatarOf(String uid) => memberById(uid)?.avatarUrl;
+
+  /// صورة الطرف التاني في محادثة فردية.
+  String? otherAvatar(String myUid) {
+    final uid = otherUid(myUid);
+    if (uid == null) return null;
+    return avatarOf(uid);
+  }
+
+  /// اسم العضو، ولو مش موجود نرجّع uid.
+  /// اسم عضو. الحساب المحذوف مالوش بروفايل أصلاً (sender_id بقى null)،
+  /// فبدل ما نعرض uuid أو نقع، بنقول "حساب محذوف".
+  String nameOf(String uid) {
+    if (uid.isEmpty) return deletedAccountLabel;
+    final m = memberById(uid);
+    if (m == null) return deletedAccountLabel;
+    final name = m.displayName.isNotEmpty ? m.displayName : m.username;
+    return name.isEmpty ? deletedAccountLabel : name;
+  }
+
+  /// عنوان المحادثة من وجهة نظر المستخدم الحالي.
+  String titleFor(String myUid) {
+    if (type == ChatType.group) {
+      return title.isEmpty ? 'مجموعة' : title;
+    }
+    for (final m in members) {
+      if (m.userId != myUid) {
+        final name = m.displayName.isNotEmpty ? m.displayName : m.username;
+        return name.isEmpty ? deletedAccountLabel : name;
+      }
+    }
+    // محادثة فردية من غير الطرف التاني = حسابه اتحذف
+    return title.isEmpty ? deletedAccountLabel : title;
+  }
+
+  /// بنستخدمها لكاش القايمة على الجهاز (فتح التطبيق من غير نت).
+  Map<String, dynamic> toMap() => <String, dynamic>{
+        'id': id,
+        'type': type == ChatType.group ? 'group' : 'direct',
+        'title': title,
+        'members': members.map((m) => m.toMap()).toList(),
+        'my_role': roleToString(myRole),
+        'seq': seq,
+        'last_message_text': lastMessageText,
+        if (lastMessageAt != null)
+          'last_message_at': lastMessageAt!.toUtc().toIso8601String(),
+        if (lastSenderId != null) 'last_sender_id': lastSenderId,
+        'my_last_read_seq': myLastReadSeq,
+        'disappearing_seconds': disappearingSeconds,
+        'unread_count': unreadCount,
+        if (photoUrl != null) 'photo_url': photoUrl,
+      };
+
+  factory ChatSummary.fromMap(Map<String, dynamic> map) {
+    final rawMembers = map['members'];
+    final members = <ChatMemberInfo>[];
+    if (rawMembers is List) {
+      for (final item in rawMembers) {
+        if (item is Map) {
+          members.add(ChatMemberInfo.fromMap(Map<String, dynamic>.from(item)));
+        }
+      }
+    }
+    final lastAt = map['last_message_at'];
+    return ChatSummary(
+      id: map['id'] as String,
+      type: (map['type'] as String?) == 'group' ? ChatType.group : ChatType.direct,
+      title: (map['title'] as String?) ?? '',
+      members: members,
+      myRole: roleFromString(map['my_role'] as String?),
+      seq: (map['seq'] as num?)?.toInt() ?? 0,
+      lastMessageText: (map['last_message_text'] as String?) ?? '',
+      lastMessageAt: lastAt is String ? DateTime.tryParse(lastAt)?.toLocal() : null,
+      myLastReadSeq: (map['my_last_read_seq'] as num?)?.toInt() ?? 0,
+      unreadCount: (map['unread_count'] as num?)?.toInt() ?? 0,
+      photoUrl: map['photo_url'] as String?,
+      lastSenderId: map['last_sender_id'] as String?,
+      disappearingSeconds: (map['disappearing_seconds'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+
+/// حالة الكتم والتثبيت والأرشفة لمحادثة، من my_chat_flags().
+class ChatFlags {
+  const ChatFlags({
+    this.mutedUntil,
+    this.pinnedAt,
+    this.wallpaper,
+    this.archivedAt,
+  });
+
+  final DateTime? mutedUntil;
+  final DateTime? pinnedAt;
+
+  /// خلفية المحادثة زي ما جاية من السيرفر (null = الافتراضي).
+  final Map<String, dynamic>? wallpaper;
+
+  /// وقت الأرشفة (null = مش مؤرشفة). الأرشفة شخصية: بتخصني أنا بس.
+  final DateTime? archivedAt;
+
+  bool get muted {
+    final until = mutedUntil;
+    return until != null && until.isAfter(DateTime.now());
+  }
+
+  bool get pinned => pinnedAt != null;
+
+  bool get archived => archivedAt != null;
+
+  factory ChatFlags.fromMap(Map<String, dynamic> map) => ChatFlags(
+        mutedUntil: map['muted_until'] is String
+            ? DateTime.tryParse(map['muted_until'] as String)?.toLocal()
+            : null,
+        pinnedAt: map['pinned_at'] is String
+            ? DateTime.tryParse(map['pinned_at'] as String)?.toLocal()
+            : null,
+        wallpaper: map['wallpaper'] is Map
+            ? Map<String, dynamic>.from(map['wallpaper'] as Map)
+            : null,
+        archivedAt: map['archived_at'] is String
+            ? DateTime.tryParse(map['archived_at'] as String)?.toLocal()
+            : null,
+      );
+}

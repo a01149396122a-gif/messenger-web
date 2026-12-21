@@ -1,0 +1,992 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/material.dart';
+import '../../design/app_motion.dart';
+import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
+
+import '../../data/auth_service.dart';
+import '../../data/avatar_service.dart';
+import '../../data/avatar_store.dart';
+import '../../data/media_service.dart';
+import '../../data/permission_service.dart';
+import '../../data/chat_repository.dart';
+import '../auth/invite_code_dialog.dart';
+import '../../data/models/app_user.dart';
+import '../../theme/app_theme.dart';
+import 'blocked_users_screen.dart';
+import 'delete_account_screen.dart';
+import '../../data/contact_match_service.dart';
+import '../../data/contacts_consent.dart';
+import '../../data/theme_mode_service.dart';
+import '../../data/media_cache.dart';
+import '../../data/push_service.dart';
+import '../calls/call_history_screen.dart';
+import '../common/user_avatar.dart';
+import '../permissions/permission_prompt.dart';
+import '../permissions/permissions_screen.dart';
+import '../settings/settings_screen.dart';
+import '../settings/settings_widgets.dart';
+import 'avatar_crop_screen.dart';
+import 'change_username_dialog.dart';
+import '../../theme/design_tokens.dart';
+import '../../design/numerals.dart';
+
+class ProfileScreen extends StatefulWidget {
+  const ProfileScreen({
+    super.key,
+    required this.repository,
+    required this.auth,
+    required this.me,
+  });
+
+  final ChatRepository repository;
+  final AuthService auth;
+  final AppUser me;
+
+  @override
+  State<ProfileScreen> createState() => _ProfileScreenState();
+}
+
+class _ProfileScreenState extends State<ProfileScreen> {
+  late String _displayName = widget.me.displayName;
+
+  /// اسم المستخدم المعروض. بيتغيّر محليًا بعد ما السيرفر يقبل التغيير،
+  /// زي [_displayName] بالظبط، عشان الشاشة ما تحتاجش إعادة تحميل.
+  late String _username = widget.me.username;
+
+  /// مسار صورة البروفايل (`avatar/<uid>/<file>`) أو null = مفيش صورة.
+  late String? _avatarPath = widget.me.avatarUrl;
+
+  bool _busy = false;
+  bool _avatarBusy = false;
+
+  /// حجم الكاش (للعرض في الإعدادات): على الموبايل ملفات الميديا على
+  /// القرص، وعلى الويب كاش المتصفح اللي الـservice worker بيملاه.
+  int _cacheBytes = 0;
+
+  String get _cacheLabel {
+    if (_cacheBytes <= 0) return 'مفيش حاجة متخزنة';
+    if (_cacheBytes < 1024 * 1024) {
+      return '${Ar.number((_cacheBytes / 1024).round())} ك.ب';
+    }
+    return '${Ar.digits((_cacheBytes / (1024 * 1024)).toStringAsFixed(1))} م.ب';
+  }
+
+  Future<void> _loadCacheSize() async {
+    final bytes = await MediaCache.instance.sizeBytes();
+    if (mounted) setState(() => _cacheBytes = bytes);
+  }
+
+  /// مسح الكاش بإرادة المستخدم. الصور بتتنزّل تاني أول ما تفتح المحادثة.
+  Future<void> _clearCache() async {
+    final ok = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('تمسح كاش الصور والرسايل الصوتية؟'),
+        content: const Text(
+          'الصور والرسايل الصوتية هتتنزّل تاني أول ما تفتحها. '
+          'مفيش رسايل هتتشال.'
+          // على الويب الزرار ده بيمسح كمان كاش ملفات التطبيق في المتصفح،
+          // فلازم نقولها بدل ما المستخدم يتفاجئ بتحميل تاني.
+          '${kIsWeb ? ' وكمان ملفات التطبيق المتخزنة في المتصفح هتتنزّل تاني أول فتح.' : ''}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('لا'),
+          ),
+          destructiveTextButton(context,
+              label: 'امسح',
+              onPressed: () => Navigator.of(dialogContext).pop(true)),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await MediaCache.instance.clear();
+    await _loadCacheSize();
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('اتمسح')));
+    }
+  }
+  // الرقم مربوط ولا لأ — بيتقري من السيرفر (my_phone_linked) لأن
+  // profiles.phone_hash بقى دايماً null بعد patch_019.
+  bool _phoneLinked = false;
+  bool _contactsDiscovery = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // الحالة بتتقرا من التخزين المحلي — الافتراضي مقفول
+    unawaited(ContactsConsent.isEnabled().then((value) {
+      if (mounted && value != _contactsDiscovery) {
+        setState(() => _contactsDiscovery = value);
+      }
+    }));
+    unawaited(_loadCacheSize());
+    unawaited(widget.repository.myPhoneLinked().then((linked) {
+      if (mounted && linked != _phoneLinked) {
+        setState(() => _phoneLinked = linked);
+      }
+    }));
+  }
+
+  Future<void> _enterInviteCode() async {
+    final ok = await showInviteCodeDialog(context, widget.repository);
+    if (!mounted || !ok) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('اتفعّل — تقدر تبدأ محادثات دلوقتي')),
+    );
+  }
+
+  /// قايمة صورة البروفايل: من المعرض، من الكاميرا، أو حذف الصورة.
+  Future<void> _avatarOptions() async {
+    if (_avatarBusy) return;
+    final action = await showAppSheet<String>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: Text('من المعرض'),
+              onTap: () => Navigator.of(sheetContext).pop('gallery'),
+            ),
+            ListTile(
+              leading: Icon(Icons.photo_camera_outlined),
+              title: Text('من الكاميرا'),
+              onTap: () => Navigator.of(sheetContext).pop('camera'),
+            ),
+            if ((_avatarPath ?? '').isNotEmpty)
+              ListTile(
+                leading: Icon(Icons.delete_outline, color: context.colors.danger),
+                title: Text(
+                  'حذف الصورة',
+                  style: TextStyle(color: context.colors.danger),
+                ),
+                onTap: () => Navigator.of(sheetContext).pop('remove'),
+              ),
+            ListTile(
+              leading: Icon(Icons.close),
+              title: Text('إلغاء'),
+              onTap: () => Navigator.of(sheetContext).pop(),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'gallery') {
+      await _pickAvatar(ImageSource.gallery);
+    } else if (action == 'camera') {
+      await _pickAvatar(ImageSource.camera);
+    } else if (action == 'remove') {
+      await _removeAvatar();
+    }
+  }
+
+  /// اختيار → قص مربع → ضغط → رفع على B2 → حفظ المسار في profiles.
+  Future<void> _pickAvatar(ImageSource source) async {
+    // الإذن بيتشرح ويطلب، لكن رفضه مش بيمنع الفتح: منتقي النظام بيفتح من
+    // غير إذن تخزين، وقبل كده كان الرفض بيقفل اختيار الصورة خالص.
+    if (source == ImageSource.gallery) {
+      await askForPermission(context, AppPermission.photos);
+      if (!mounted) return;
+    }
+    Uint8List? raw;
+    try {
+      raw = await AvatarService.instance.pickBytes(source: source);
+    } on CameraPermissionDenied {
+      // زرار الكاميرا كان بيبان ميّت لما الإذن يترفض.
+      if (mounted) {
+        final blocked =
+            await PermissionService.instance.status(AppPermission.camera) ==
+                PermissionState.permanentlyDenied;
+        if (!mounted) return;
+        _toast(
+          'محتاج إذن الكاميرا عشان تصوّر',
+          actionLabel: blocked ? 'الإعدادات' : null,
+          onAction: blocked
+              ? () => PermissionService.instance.openSettings()
+              : null,
+        );
+      }
+      return;
+    } catch (_) {
+      if (mounted) _toast('مش قادر أفتح الكاميرا/المعرض');
+      return;
+    }
+    if (raw == null || !mounted) return;
+
+    setState(() => _avatarBusy = true);
+    final rawBytes = raw;
+    try {
+      if (!mounted) return;
+      final cropped = await Navigator.of(context).push<Uint8List>(
+        appVerticalPageRoute<Uint8List>(
+          (_) => AvatarCropScreen(bytes: rawBytes),
+        ),
+      );
+      if (cropped == null || !mounted) return;
+      final jpeg = await AvatarService.instance.compress(cropped);
+      final path = await AvatarService.instance.upload(
+        uid: widget.me.id,
+        jpeg: jpeg,
+      );
+      final previous = _avatarPath;
+      await widget.repository.updateAvatarPath(path);
+      AvatarStore.instance.setUser(widget.me.id, path);
+      if (!mounted) return;
+      setState(() => _avatarPath = path);
+      if (previous != null && previous.isNotEmpty && previous != path) {
+        unawaited(AvatarService.instance.delete(previous));
+      }
+      _toast('صورتك اتغيرت');
+    } on AvatarRejected catch (e) {
+      if (mounted) _toast(e.message);
+    } catch (e) {
+      if (mounted) _toast(AuthService.arabicError(e));
+    } finally {
+      if (mounted) setState(() => _avatarBusy = false);
+    }
+  }
+
+  /// حذف الصورة: الصف بيتفضّى، والصورة بتتشال من التخزين.
+  Future<void> _removeAvatar() async {
+    final current = _avatarPath;
+    if ((current ?? '').isEmpty) return;
+    final sure = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('تحذف صورة البروفايل؟'),
+        content: const Text('هترجع للصورة الافتراضية عند كل الناس.'),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('لا'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('احذف'),
+          ),
+        ],
+      ),
+    );
+    if (sure != true || !mounted) return;
+    setState(() => _avatarBusy = true);
+    try {
+      await widget.repository.updateAvatarPath(null);
+      AvatarStore.instance.setUser(widget.me.id, null);
+      if (mounted) setState(() => _avatarPath = null);
+      unawaited(AvatarService.instance.delete(current!));
+      _toast('الصورة اتشالت');
+    } catch (e) {
+      if (mounted) _toast(AuthService.arabicError(e));
+    } finally {
+      if (mounted) setState(() => _avatarBusy = false);
+    }
+  }
+
+  void _toast(String message, {String? actionLabel, VoidCallback? onAction}) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(message),
+        // persist الافتراضي true لما فيه زرار — الرسالة بتفضل على الشاشة
+        // للأبد. بنقفلها بعد ٦ ثواني زي باقي رسايل التطبيق.
+        persist: false,
+        duration: const Duration(seconds: 6), // design-lint: ok (مؤقت أو مهلة، مش حركة)
+        action: actionLabel == null
+            ? null
+            : SnackBarAction(
+                label: actionLabel,
+                onPressed: () {
+                  messenger.hideCurrentSnackBar();
+                  onAction?.call();
+                },
+              ),
+      ),
+    );
+  }
+
+  /// تغيير اسم المستخدم: حوار واحد بيتولى الصيغة والتفرّد وقاعدة
+  /// الأسبوعين، ويرجّع الاسم الجديد لما السيرفر يقبله.
+  Future<void> _editUsername() async {
+    final updated = await showChangeUsernameDialog(
+      context: context,
+      repository: widget.repository,
+      current: _username,
+    );
+    if (!mounted || updated == null) return;
+    setState(() => _username = updated);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('اسم المستخدم بقى @$updated')),
+    );
+  }
+
+  Future<void> _editName() async {
+    final controller = TextEditingController(text: _displayName);
+    final result = await showAppDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('تعديل الاسم'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          // نفس حد الاسم في شاشة الحساب (40). من غير الحد ده كان ممكن
+          // اسم 500 حرف يتسجل ويقصّ في قوايم المحادثات.
+          inputFormatters: <TextInputFormatter>[
+            LengthLimitingTextInputFormatter(40),
+          ],
+          decoration: const InputDecoration(labelText: 'الاسم الظاهر'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('إلغاء'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(controller.text.trim()),
+            child: const Text('حفظ'),
+          ),
+        ],
+      ),
+    );
+
+    if (result == null) return;
+    if (result.isEmpty) {
+      // قبل كده: المستخدم بيمسح الاسم ويدوس حفظ، ومفيش أي حاجة بتحصل.
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('اكتب اسمك')),
+        );
+      }
+      return;
+    }
+    if (result == _displayName) return;
+
+    setState(() => _busy = true);
+    try {
+      await widget.repository.updateDisplayName(widget.me.id, result);
+      if (!mounted) return;
+      setState(() => _displayName = result);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('الاسم اتغير')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(AuthService.arabicError(e))),
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// بيعمل كود دعوة ويعرضه مع زرار نسخ.
+  Future<void> _createInvite() async {
+    setState(() => _busy = true);
+    try {
+      final code = await widget.repository.createInvite();
+      if (!mounted) return;
+      if (code.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('مش قادر أعمل كود دلوقتي، جرّب تاني.')),
+        );
+        return;
+      }
+      await showAppDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('كود الدعوة'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                code,
+                textDirection: TextDirection.ltr,
+                style: context.texts.titleLarge?.copyWith(letterSpacing: 4),
+              ),
+              SizedBox(height: context.spacing.md),
+              Text(
+                'ابعت الكود ده لصاحبك. صالح ١٤ يوم ومرة واحدة.',
+                textAlign: TextAlign.center,
+                style: context.texts.bodySmall,
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: code));
+                if (dialogContext.mounted) Navigator.of(dialogContext).pop();
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('الكود اتنسخ')),
+                );
+              },
+              child: const Text('انسخ'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('تمام'),
+            ),
+          ],
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(AuthService.arabicError(e))),
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// ربط رقم الموبايل: الرقم بيتحوّل لبصمة على الجهاز، والبصمة بس
+  /// اللي بتطلع منه.
+  /// نفس الشرح اللي في شاشة المحادثات، من غير أي وعد بالخصوصية.
+  Future<bool> _confirmContactsDiscovery() async {
+    final agreed = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('تفتح لقاء الأصحاب؟'),
+        content: const Text(
+          'هنقرا أرقام التليفونات على جهازك ونحوّل كل رقم لبصمة على الموبايل — الرقم نفسه مش بيطلع ولا بيتخزن في أي مكان، والبصمات بس هي اللي بتطلع.\n\n'
+          'البصمة مش الرقم، بس أي حد عنده البصمة يقدر يطابقها بالرقم بالتجربة. يعني دي معلومة عن الرقم، مش سر.\n\n'
+          'مش بنبعت الأسماء ولا أي حاجة تانية.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('إلغاء'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('موافق'),
+          ),
+        ],
+      ),
+    );
+    return agreed == true;
+  }
+
+  Future<void> _linkPhone() async {
+    final linked = _phoneLinked;
+    if (linked) {
+      final sure = await showAppDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('تشيل رقمك؟'),
+          content: const Text('أصحابك مش هيشوفوك في "من الأصحاب" تاني.'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('لا'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('شيله'),
+            ),
+          ],
+        ),
+      );
+      if (sure != true) return;
+      setState(() => _busy = true);
+      try {
+        await widget.repository.clearMyPhoneHash();
+        if (!mounted) return;
+        setState(() => _phoneLinked = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('الرقم اتشال')),
+        );
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(AuthService.arabicError(e))),
+          );
+        }
+      } finally {
+        if (mounted) setState(() => _busy = false);
+      }
+      return;
+    }
+
+    final controller = TextEditingController();
+    final entered = await showAppDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('اربط رقمك'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: controller,
+              autofocus: true,
+              keyboardType: TextInputType.phone,
+              textDirection: TextDirection.ltr,
+              decoration: const InputDecoration(
+                labelText: 'رقم الموبايل',
+                hintText: '01012345678',
+              ),
+            ),
+            SizedBox(height: context.spacing.md),
+            Text(
+              'بنحوّل الرقم لبصمة على الموبايل قبل ما يطلع — الرقم نفسه مش بيتبعت ولا بيتخزن، والبصمة بس هي اللي بتتبعت. '
+              'البصمة مش الرقم، بس ممكن تتطابق مع الرقم بالتجربة — يعني اعتبرها معلومة عن الرقم مش سر.',
+              style: context.texts.bodySmall,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('إلغاء'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(controller.text.trim()),
+            child: const Text('اربط'),
+          ),
+        ],
+      ),
+    );
+    if (entered == null || entered.isEmpty) return;
+
+    final hash = ContactMatchService.hashPhone(entered);
+    if (hash == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('الرقم شكله مش صح، جرّب تكتبه تاني.')),
+        );
+      }
+      return;
+    }
+
+    setState(() => _busy = true);
+    try {
+      await widget.repository.setMyPhoneHash(hash);
+      if (!mounted) return;
+      setState(() => _phoneLinked = true);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('الرقم اتربط')),
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(AuthService.arabicError(e))),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _signOut() async {
+    // الخروج بيسأل عن الكاش: الصور والفويس بتفضل على الجهاز بشكل مقصود
+    // (عشان ترجع تلاقيها لو دخلت تاني)، فالمستخدم لازم يقرر لو عايز
+    // يمسحها — مش إحنا نقرر عنه في السر.
+    var clearCache = false;
+    final proceed = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('تسجيل خروج'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                'الرسايل هتفضل على حسابك في السيرفر. لما تدخل تاني هتلاقيها.',
+                style: context.texts.bodyLarge,
+              ),
+              SizedBox(height: context.spacing.md),
+              CheckboxListTile(
+                value: clearCache,
+                onChanged: (value) =>
+                    setDialogState(() => clearCache = value ?? false),
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                title: const Text('امسح كاش الصور والرسايل الصوتية من الجهاز'),
+                subtitle: Text(_cacheLabel, style: context.texts.bodySmall),
+              ),
+            ],
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('إلغاء'),
+            ),
+            destructiveTextButton(context,
+                label: 'خروج',
+                onPressed: () => Navigator.of(dialogContext).pop(true)),
+          ],
+        ),
+      ),
+    );
+    if (proceed != true) return;
+
+    // نشيل توكن الإشعارات قبل الخروج، وإلا الجهاز يفضل يستقبل إشعارات
+    // الحساب اللي خرج منه.
+    //
+    // ومهما حصل في التنضيف ده، الخروج لازم يكمل: قبل كده فشل إلغاء
+    // التوكن (شبكة، أو Firebase مش جاهز) كان بيوقف الخروج في نصه —
+    // المستخدم بيدوس «خروج» والديلوج بيقفل وهو لسه داخل، من غير أي رسالة.
+    try {
+      await PushService.instance.unregister(widget.repository);
+    } catch (_) {
+      // التوكن هيتلغى في أول محاولة ناجحة بعد كده، أو مع الخروج من
+      // أي جهاز تاني.
+    }
+    if (clearCache) {
+      try {
+        await MediaCache.instance.clear();
+      } catch (_) {
+        // المسح فشل: الخروج بيكمل، والكاش بيتشال من الإعدادات بعدين
+      }
+    }
+    try {
+      await widget.auth.signOut();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(AuthService.arabicError(e))),
+        );
+      }
+      return;
+    }
+    if (!mounted) return;
+    Navigator.of(context).popUntil((route) => route.isFirst);
+  }
+
+  /// اختيار وضع الألوان: داكن (الافتراضي) / فاتح / حسب النظام.
+  Future<void> _pickThemeMode(BuildContext context) async {
+    final current = ThemeModeService.instance.mode.value;
+    final picked = await showAppDialog<ThemeMode>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: const Text('المظهر'),
+        children: <Widget>[
+          for (final mode in <ThemeMode>[
+            ThemeMode.dark,
+            ThemeMode.light,
+            ThemeMode.system,
+          ])
+            RadioListTile<ThemeMode>(
+              value: mode,
+              groupValue: current,
+              title: Text(ThemeModeService.label(mode)),
+              onChanged: (value) => Navigator.of(dialogContext).pop(value),
+            ),
+        ],
+      ),
+    );
+    if (picked == null) return;
+    await ThemeModeService.instance.set(picked);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('بروفايلك'),
+        actions: <Widget>[
+          IconButton(
+            tooltip: 'الإعدادات',
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: () => Navigator.of(context).push(
+              AppPageRoute<void>(
+                builder: (_) => SettingsScreen(
+                  repository: widget.repository,
+                  auth: widget.auth,
+                  me: widget.me,
+                  onSignOut: _signOut,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: DesktopSettingsBody(
+          child: ListView(
+          padding: EdgeInsetsDirectional.symmetric(
+            horizontal: context.spacing.lg,
+            vertical: context.spacing.xl,
+          ),
+          children: [
+            // أفاتار 104dp (نصف قطر 52) زي مواصفات شاشة البروفايل،
+            // وعليه زرار كاميرا صغير: بيفتح المعرض/الكاميرا/الحذف.
+            Center(
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: <Widget>[
+                  UserAvatar(
+                    uid: widget.me.id,
+                    name: _displayName,
+                    path: _avatarPath,
+                    radius: 52,
+                    onTap: _avatarBusy ? null : _avatarOptions,
+                  ),
+                  PositionedDirectional(
+                    bottom: -9,
+                    end: -9,
+                    child: GestureDetector(
+                      onTap: _avatarBusy ? null : _avatarOptions,
+                      behavior: HitTestBehavior.opaque,
+                      // الدايرة شكلها 34، لكن هدف اللمس 48 (الحشو
+                      // حوالين الدايرة نفسه بيتضغط كمان).
+                      child: SizedBox(
+                        width: context.sizes.touchTargetMin,
+                        height: context.sizes.touchTargetMin,
+                        child: Center(
+                          child: Container(
+                            width: 34,
+                            height: 34,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: context.colors.primary,
+                              border: Border.all(
+                                color: Theme.of(context).scaffoldBackgroundColor,
+                                width: 3,
+                              ),
+                            ),
+                            child: _avatarBusy
+                                ? Padding(
+                                    padding: const EdgeInsets.all(Space.u8),
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: context.colors.onPrimary,
+                                    ),
+                                  )
+                                : Icon(
+                                    Icons.photo_camera,
+                                    semanticLabel: 'تغيير الصورة',
+                                    size: 17,
+                                    color: context.colors.onPrimary,
+                                  ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            SizedBox(height: context.spacing.md),
+            Center(
+              child: Text(
+                _displayName,
+                style: context.texts.headlineSmall,
+              ),
+            ),
+            const SizedBox(height: Space.u4),
+            Center(
+              child: Text(
+                '@$_username',
+                textDirection: TextDirection.ltr,
+                style: context.texts.bodySmall,
+              ),
+            ),
+            const SizedBox(height: Space.u28),
+            // بطاقة مجمّعة: الشكل كله جاي من cardTheme (سطح + حد 0.75 + 16).
+            Card(
+              child: Column(
+                children: [
+                  ListTile(
+                    leading: const Icon(Icons.badge_outlined),
+                    title: const Text('الاسم الظاهر'),
+                    subtitle: Text(_displayName),
+                    trailing: const Icon(Icons.edit_outlined, size: 20),
+                    onTap: _busy ? null : _editName,
+                  ),
+                  Divider(height: 1, indent: 56, endIndent: 16, color: context.colors.border),
+                  ListTile(
+                    leading: const Icon(Icons.alternate_email),
+                    title: const Text('اسم المستخدم'),
+                    subtitle: Text(_username, textDirection: TextDirection.ltr),
+                    trailing: const Icon(Icons.edit_outlined, size: 20),
+                    onTap: _busy ? null : _editUsername,
+                  ),
+                  Divider(height: 1, indent: 56, endIndent: 16, color: context.colors.border),
+                  // التطبيق invite-only: المدخل ده بيخلّي اللي فاته الكود
+                  // في التسجيل يلاقيه من غير ما يتوه.
+                  ListTile(
+                    leading: const Icon(Icons.confirmation_number_outlined),
+                    title: const Text('كود الدعوة'),
+                    subtitle: const Text('عندك كود؟ فعّله من هنا'),
+                    trailing: const Icon(Icons.chevron_right, size: 20,
+                        textDirection: TextDirection.rtl),
+                    onTap: _busy ? null : _enterInviteCode,
+                  ),
+                  Divider(height: 1, indent: 56, endIndent: 16, color: context.colors.border),
+                  ListTile(
+                    leading: Icon(
+                      _phoneLinked ? Icons.phone_android : Icons.phone_iphone_outlined,
+                      color: _phoneLinked ? context.colors.success : context.colors.primary,
+                    ),
+                    title: const Text('رقم الموبايل'),
+                    subtitle: Text(
+                      _phoneLinked
+                          ? 'مربوط — بصمة بس، الرقم مش متخزن'
+                          : 'اربطه عشان تلاقي أصحابك',
+                    ),
+                    trailing: Icon(
+                      _phoneLinked ? Icons.link_off : Icons.add_link,
+                      size: 20,
+                    ),
+                    onTap: _busy ? null : _linkPhone,
+                  ),
+                  Divider(height: 1, indent: 56, endIndent: 16, color: context.colors.border),
+                  SwitchListTile(
+                    secondary: Icon(Icons.people_outline, color: context.colors.primary),
+                    title: const Text('لقاء الأصحاب من التليفونات'),
+                    subtitle: Text(
+                      _contactsDiscovery
+                          ? 'مفتوحة — بصمات أرقام بس، والغرض لقاء الأصحاب'
+                          : 'مقفولة — مش بيطلع أي حاجة من تليفوناتك',
+                      style: context.texts.bodySmall,
+                    ),
+                    value: _contactsDiscovery,
+                    activeColor: context.colors.primary,
+                    onChanged: (value) async {
+                      if (value) {
+                        final ok = await _confirmContactsDiscovery();
+                        if (!ok) return;
+                        await ContactsConsent.enable();
+                      } else {
+                        await ContactsConsent.disable();
+                      }
+                      if (!mounted) return;
+                      setState(() => _contactsDiscovery = value);
+                    },
+                  ),
+                  Divider(height: 1, indent: 56, endIndent: 16, color: context.colors.border),
+                  ValueListenableBuilder<ThemeMode>(
+                    valueListenable: ThemeModeService.instance.mode,
+                    builder: (context, mode, _) => ListTile(
+                      leading: const Icon(Icons.brightness_6_outlined),
+                      title: const Text('المظهر'),
+                      subtitle: Text(ThemeModeService.label(mode)),
+                      trailing: const Icon(Icons.chevron_right, size: 20,
+                          textDirection: TextDirection.rtl),
+                      onTap: () => _pickThemeMode(context),
+                    ),
+                  ),
+                  Divider(height: 1, indent: 56, endIndent: 16, color: context.colors.border),
+                  ListTile(
+                    leading: const Icon(Icons.sd_storage_outlined),
+                    title: Text(
+                      kIsWeb
+                          ? 'كاش الصور والرسايل الصوتية وملفات التطبيق'
+                          : 'كاش الصور والرسايل الصوتية',
+                    ),
+                    subtitle: Text(_cacheLabel),
+                    trailing: const Icon(Icons.delete_outline, size: 20),
+                    onTap: _busy ? null : _clearCache,
+                  ),
+                  Divider(height: 1, indent: 56, endIndent: 16, color: context.colors.border),
+                  ListTile(
+                    leading: const Icon(Icons.verified_user_outlined),
+                    title: const Text('الأذونات'),
+                    subtitle: Text(
+                      'الإشعارات، الميكروفون، الصور',
+                      style: context.texts.bodySmall,
+                    ),
+                    trailing: const Icon(Icons.chevron_right, size: 20,
+                        textDirection: TextDirection.rtl),
+                    onTap: () => Navigator.of(context).push(
+                      AppPageRoute<void>(
+                        builder: (_) => const PermissionsScreen(),
+                      ),
+                    ),
+                  ),
+                  Divider(height: 1, indent: 56, endIndent: 16, color: context.colors.border),
+                  // مدخل سجل المكالمات: الصادرة والواردة والفائتة.
+                  ListTile(
+                    leading: const Icon(Icons.call_outlined),
+                    title: const Text('سجل المكالمات'),
+                    subtitle: Text(
+                      'الصادرة والواردة والفائتة',
+                      style: context.texts.bodySmall,
+                    ),
+                    trailing: const Icon(Icons.chevron_right, size: 20,
+                        textDirection: TextDirection.rtl),
+                    onTap: () => Navigator.of(context).push(
+                      AppPageRoute<void>(
+                        builder: (_) => const CallHistoryScreen(),
+                      ),
+                    ),
+                  ),
+                  Divider(height: 1, indent: 56, endIndent: 16, color: context.colors.border),
+                  ListTile(
+                    leading: const Icon(Icons.block_outlined),
+                    title: const Text('المحظورون'),
+                    subtitle: Text(
+                      'تشوفهم وتفك الحظر',
+                      style: context.texts.bodySmall,
+                    ),
+                    trailing: const Icon(Icons.chevron_right, size: 20,
+                        textDirection: TextDirection.rtl),
+                    onTap: () => Navigator.of(context).push(
+                      AppPageRoute<void>(
+                        builder: (_) => BlockedUsersScreen(
+                          repository: widget.repository,
+                        ),
+                      ),
+                    ),
+                  ),
+                  Divider(height: 1, indent: 56, endIndent: 16, color: context.colors.border),
+                  ListTile(
+                    leading: Icon(Icons.card_giftcard_outlined, color: context.colors.primary),
+                    title: const Text('اعمل كود دعوة'),
+                    subtitle: const Text('كود يدخل بيه صاحبك'),
+                    trailing: const Icon(Icons.chevron_right, size: 20,
+                        textDirection: TextDirection.rtl),
+                    onTap: _busy ? null : _createInvite,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: Space.u24),
+            TextButton(
+              onPressed: () => Navigator.of(context).push(
+                AppPageRoute<void>(
+                  builder: (_) => DeleteAccountScreen(auth: widget.auth),
+                ),
+              ),
+              child: Text(
+                'حذف الحساب',
+                style: context.texts.bodySmall?.copyWith(color: context.colors.danger),
+              ),
+            ),
+            const SizedBox(height: Space.u8),
+            OutlinedButton.icon(
+              onPressed: _busy ? null : _signOut,
+              icon: const Icon(Icons.logout),
+              label: const Text('تسجيل خروج'),
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size.fromHeight(48),
+                foregroundColor: context.colors.danger,
+                side: BorderSide(color: context.colors.danger),
+                textStyle: context.texts.labelLarge,
+              ),
+            ),
+            const SizedBox(height: Space.u20),
+            Text(
+              'الرسايل بتتزامن لوحدها.',
+              textAlign: TextAlign.center,
+              style: context.texts.bodySmall,
+            ),
+          ],
+        ),
+        ),
+      ),
+    );
+  }
+}

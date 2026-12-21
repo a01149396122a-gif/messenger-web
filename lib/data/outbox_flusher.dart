@@ -1,0 +1,290 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:supabase_flutter/supabase_flutter.dart';
+
+import 'chat_repository.dart';
+import 'crash_reporting.dart';
+import 'media_service.dart';
+import 'offline_error.dart';
+import 'outbox.dart';
+import 'send_rate_limit.dart';
+
+/// تفريغ طابور الإرسال — نص وصور وصوت وملفات.
+///
+/// قبل كده كان النص بس هو اللي بيتحفظ، والصورة اللي تفشل في نص الرفع كانت
+/// بتضيع. دلوقتي الملف بيتنقل لمكان دائم أول ما يدخل الطابور، والتفريغ
+/// بيرفعه ويبعته.
+///
+/// التراجع أسي (10 ثواني، 20، 40… لحد 10 دقايق) بدل جدول ثابت: الشبكة
+/// اللي رجعت بتشتغل بسرعة، والشبكة اللي واقعة مش محتاجة محاولة كل ثانية.
+class OutboxFlusher {
+  OutboxFlusher._();
+
+  static bool _running = false;
+
+  /// عدّاد زمني (monotonic) لمحاولة التفريغ الشغالة.
+  ///
+  /// ليه: لو طلب علّق (سوكت نص مفتوح)، `_running` كان بيفضل true للأبد
+  /// وكل تفريغ بعده بيرجع على طول — يعني الرسائل مش بتتبعت خالص لحد ما
+  /// التطبيق يتقفل ويتفتح. العدّاد بيخلّينا نفكّ القفل بعد مهلة معقولة.
+  static final Stopwatch _runningFor = Stopwatch();
+
+  /// أقصى مدة نقبلها لمحاولة تفريغ واحدة قبل ما نعتبرها عالقة.
+  static const Duration maxFlushAge = Duration(minutes: 15); // design-lint: ok (مهلة، مش حركة)
+
+  /// مهلة الطلب الواحد (إرسال/تعديل).
+  ///
+  /// `Duration` مش `const` عشان الاختبارات تقدر تقصّرها من غير ما تستنى
+  /// ٣٠ ثانية حقيقية.
+  static Duration sendTimeout = const Duration(seconds: 30); // design-lint: ok (مهلة شبكة، مش حركة)
+
+  /// ترتيب المحاولة: النص والتعديل الأول، والميديا بعديهم.
+  ///
+  /// ليه: رفع فيديو ١٥٠ ميجا على شبكة بطيئة بياخد دقايق، ولو كان في أول
+  /// الطابور الرسالة النصية اللي بعده بتستنى معاه بلا أي سبب.
+  @visibleForTesting
+  static List<OutboxItem> orderForFlush(List<OutboxItem> items) {
+    final quick = <OutboxItem>[];
+    final media = <OutboxItem>[];
+    for (final item in items) {
+      (item.localPath == null ? quick : media).add(item);
+    }
+    return <OutboxItem>[...quick, ...media];
+  }
+
+  static Duration backoffFor(int attempts) {
+    final seconds = 10 * pow(2, min(attempts, 6)).toInt();
+    return Duration(seconds: min(seconds, 600)); // design-lint: ok
+  }
+
+  /// المصغرة اللي اتحفظت على الجهاز وقت ما الفيديو دخل الطابور (مفيش نت
+  /// ساعتها) بتترفع هنا بعد الفيديو، وبتبقى مسار في الباكت زي أي مصغرة.
+  ///
+  /// فشلها مش بيوقف الإرسال: الفيديو بيتبعت وبيتعرض من غير مصغرة.
+  static Future<String?> _uploadThumb(
+    String localPath, {
+    required String chatId,
+    required String uid,
+  }) async {
+    try {
+      final file = File(localPath);
+      if (!await file.exists()) return null;
+      final stamp = DateTime.now().millisecondsSinceEpoch;
+      return await MediaService.instance.upload(
+        chatId: chatId,
+        uid: uid,
+        media: PickedMedia(
+          file: file,
+          name: 'thumb_$stamp.jpg',
+          mime: 'image/jpeg',
+          size: await file.length(),
+          isImage: true,
+        ),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// [chatId] فاضي = كل المحادثات.
+  static Future<void> flush({
+    required ChatRepository repository,
+    required String uid,
+    String? chatId,
+  }) async {
+    if (_running) {
+      if (_runningFor.elapsed < maxFlushAge) return;
+      // محاولة سابقة عالقة: بنفكّها بدل ما الطابور يفضل مقفول للأبد.
+      CrashReporting.record(
+        StateError('outbox flush stuck for ${_runningFor.elapsed}'),
+        StackTrace.current,
+        reason: 'outbox:stuck',
+      );
+    }
+    _running = true;
+    _runningFor
+      ..reset()
+      ..start();
+    try {
+      final rawItems = chatId == null
+          ? await Outbox.instance.all()
+          : await Outbox.instance.forChat(chatId);
+      // النص الأول والميديا بعده — رفع كبير مش بيحبس رسالة نصية وراه.
+      final items = orderForFlush(rawItems);
+      final now = DateTime.now();
+      for (final item in items) {
+        // فشل دائم معروف: مش بنحاول تاني ولا بنأجّل.
+        // (الملف أكبر من الحد، أو السيرفر رفضه نهائيًا).
+        if (item.tooLarge || item.failed) continue;
+        if (!item.isDue(now)) continue;
+        try {
+          if (item.kind == 'edit') {
+            final id = item.messageId;
+            if (id == null) {
+              await Outbox.instance.remove(item.clientMsgId);
+              continue;
+            }
+            await repository.editMessage(
+              chatId: item.chatId,
+              messageId: id,
+              text: item.text,
+            ).timeout(sendTimeout);
+            await Outbox.instance.remove(item.clientMsgId);
+            continue;
+          }
+
+          var metadata = item.metadata;
+          final localPath = item.localPath;
+          final thumbLocal = metadata?['thumb_local'] as String?;
+          if (localPath != null) {
+            final file = File(localPath);
+            if (!await file.exists()) {
+              // الملف مش موجود: بنعلّمه بدل ما نشيله. الشات هيقول للمستخدم
+              // إن الملف ضاع ويشيله هو بنفسه.
+              await Outbox.instance.markLostFile(item.clientMsgId);
+              continue;
+            }
+            final name = (metadata?['name'] as String?) ?? 'ملف';
+            final mime = (metadata?['mime'] as String?) ?? 'application/octet-stream';
+            // فحص الحجم قبل أي رفع: العنصر اللي ملفه أكبر من الحد بيتعلّم
+            // فشل دائم من أول مرة، والملف بيتشال من الجهاز لأنه مش هيتغير.
+            // الحد بيتحسب من نوع الملف: الفيديو ٥٠ ميجا والباقي ١٠.
+            final size =
+                (metadata?['size'] as num?)?.toInt() ?? await file.length();
+            if (size > MediaService.limitFor(mime: mime)) {
+              await Outbox.instance.markTooLarge(item.clientMsgId);
+              try {
+                await file.delete();
+              } catch (_) {
+                // اتمسح خلاص
+              }
+              continue;
+            }
+            final uploaded = await MediaService.instance.upload(
+              chatId: item.chatId,
+              uid: uid,
+              media: PickedMedia(
+                file: file,
+                name: name,
+                mime: mime,
+                size: (metadata?['size'] as num?)?.toInt() ?? await file.length(),
+                isImage: item.type == 'image',
+              ),
+            );
+            metadata = <String, dynamic>{...?metadata, 'path': uploaded};
+            if (thumbLocal != null) {
+              final thumbPath = await _uploadThumb(
+                thumbLocal,
+                chatId: item.chatId,
+                uid: uid,
+              );
+              metadata = <String, dynamic>{...metadata}
+                ..remove('thumb_local');
+              if (thumbPath != null) metadata['thumb'] = thumbPath;
+            }
+          }
+
+          await repository.sendMessage(
+            chatId: item.chatId,
+            senderId: uid,
+            text: item.text,
+            clientMsgId: item.clientMsgId,
+            type: item.type,
+            metadata: metadata,
+            replyTo: item.replyTo,
+          ).timeout(sendTimeout);
+          await Outbox.instance.remove(item.clientMsgId);
+          if (localPath != null) {
+            try {
+              await File(localPath).delete();
+            } catch (_) {
+              // اتبعت خلاص؛ فشل المسح مش مهم
+            }
+          }
+          if (thumbLocal != null) {
+            try {
+              final file = File(thumbLocal);
+              if (await file.exists()) await file.delete();
+            } catch (_) {
+              // اتبعتت خلاص
+            }
+          }
+        } catch (e, st) {
+          // تقرير غير قاتل: الفشل مش بيقفل التطبيق بس محتاجين نشوفه
+          // (رفع اترفض، دالة وقعت، صلاحية مش موجودة...).
+          CrashReporting.record(e, st, reason: 'outbox:${item.type}');
+          // فشل دائم (الملف كبير، أو مساحة التخزين خلصت): بيتعلّم برسالة
+          // للمستخدم وبيكمّل، مش بيتأجل ومش بيوقف باقي الطابور. المشكلة في
+          // الملف أو الحساب مش في الشبكة، فإعادة المحاولة بتاكل بطارية
+          // وداتا من غير أي فايدة.
+          if (MediaService.isPermanentUploadError(e)) {
+            await Outbox.instance.markPermanent(
+              item.clientMsgId,
+              MediaService.permanentUploadMessage(e),
+            );
+            final stashed = item.localPath;
+            if (stashed != null) {
+              try {
+                await File(stashed).delete();
+              } catch (_) {
+                // اتمسح خلاص
+              }
+            }
+            continue;
+          }
+          // حد سرعة الإرسال: مش فشل ومش رفض — بنأجّلها للمدة اللي
+          // السيرفر طلبها ونسيبها في الطابور، من غير ما نزوّد عدّاد
+          // الرفض (وإلا كانت هتتقفل كفشل دائم بعد 3 محاولات).
+          final rateLimit = SendRateLimit.from(e);
+          if (rateLimit != null) {
+            await Outbox.instance.postpone(
+              item.clientMsgId,
+              attempts: item.attempts,
+              nextAttemptAt: DateTime.now().add(rateLimit.retryAfter),
+            );
+            continue;
+          }
+          final attempts = item.attempts + 1;
+          // توكن منتهي: بيتجدد لوحده، فمش رفض — إعادة سريعة.
+          if (e is PostgrestException && !isTokenError(e)) {
+            // رفض من السيرفر (صلاحيات، محادثة اتشالت): الاستنيا مش هتحله.
+            // بعد [Outbox.maxRejections] بيبقى failed بزر "حاول تاني" بدل
+            // ما يفضل يعيد كل ساعة للأبد.
+            final rejections = item.rejections + 1;
+            if (rejections >= Outbox.maxRejections) {
+              await Outbox.instance.fail(
+                item.clientMsgId,
+                rejections: rejections,
+              );
+            } else {
+              await Outbox.instance.postpone(
+                item.clientMsgId,
+                attempts: attempts,
+                nextAttemptAt: DateTime.now().add(const Duration(hours: 1)), // design-lint: ok (مؤقت أو مهلة، مش حركة)
+                rejections: rejections,
+              );
+            }
+            // مش بنوقف الطابور هنا: الرفض على محادثة واحدة (صلاحية،
+            // محادثة اتشالت) مش سبب يمنع رسالة محادثة تانية تتبعت.
+            continue;
+          }
+          await Outbox.instance.postpone(
+            item.clientMsgId,
+            attempts: attempts,
+            nextAttemptAt: DateTime.now().add(backoffFor(attempts)),
+          );
+          // وقفة عند أول فشل شبكة: لو النت قاطع، الباقي هيفشل برضه.
+          break;
+        }
+      }
+    } finally {
+      _running = false;
+      _runningFor
+        ..stop()
+        ..reset();
+    }
+  }
+}

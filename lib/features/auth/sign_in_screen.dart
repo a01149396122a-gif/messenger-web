@@ -1,0 +1,568 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../design/app_motion.dart';
+
+import '../../config/features.dart';
+import '../../config/oauth.dart';
+import '../../data/auth_service.dart';
+import '../../design/app_design.dart';
+import '../../theme/app_theme.dart';
+import 'forgot_password_sheet.dart';
+import '../../theme/design_tokens.dart';
+
+class SignInScreen extends StatefulWidget {
+  const SignInScreen({super.key, required this.auth, this.notice});
+
+  final AuthService auth;
+
+  /// رسالة بتظهر فوق الشاشة أول ما تفتح — بتستخدم لما الجلسة تخلص لوحدها
+  /// أو المستخدم يطلع من حسابه، عشان يعرف ليه رجع لشاشة الدخول.
+  final String? notice;
+
+  @override
+  State<SignInScreen> createState() => _SignInScreenState();
+}
+
+class _SignInScreenState extends State<SignInScreen> {
+  /// مفتاح الفورم بيتجدد مع تبديل الدخول/التسجيل: حالات الخطأ القديمة كانت
+  /// بتفضل معلّقة تحت الحقول، فتظهر تحت الحقل الغلط بعد التبديل.
+  GlobalKey<FormState> _formKey = GlobalKey<FormState>();
+  final _email = TextEditingController();
+  final _password = TextEditingController();
+  final _confirm = TextEditingController();
+  final _displayName = TextEditingController();
+  final _username = TextEditingController();
+
+  bool _busy = false;
+  bool _googleBusy = false;
+  bool _isSignUp = false;
+  bool _showPassword = false;
+  String? _error;
+  String? _info;
+  bool _needsConfirm = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _info = widget.notice;
+  }
+
+  @override
+  void dispose() {
+    _email.dispose();
+    _password.dispose();
+    _confirm.dispose();
+    _displayName.dispose();
+    _username.dispose();
+    super.dispose();
+  }
+
+  Future<void> _google() async {
+    if (_googleBusy) return;
+    setState(() {
+      _googleBusy = true;
+      _error = null;
+      _info = null;
+    });
+    try {
+      final res = await widget.auth.signInWithGoogle();
+      if (res == null) {
+        // المستخدم قفل نافذة جوجل — مفيش خطأ نعرضه
+        return;
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = AuthService.googleError(e));
+    } finally {
+      if (mounted) setState(() => _googleBusy = false);
+    }
+  }
+
+  Future<void> _submit() async {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+
+    setState(() {
+      _busy = true;
+      _error = null;
+      _info = null;
+      _needsConfirm = false;
+    });
+
+    try {
+      if (_isSignUp) {
+        // قبل التسجيل: نتأكد إن الاسم متاح، وإلا auth بيرجّع خطأ غامض.
+        // `null` = الفحص نفسه فشل → بنكمّل، والسيرفر هو الحكم.
+        final free = await widget.auth.usernameAvailable(_username.text);
+        if (free == false) {
+          if (mounted) {
+            setState(() {
+              _error = 'الاسم ده محجوز، اختار غيره.';
+              _busy = false;
+            });
+          }
+          return;
+        }
+        final res = await widget.auth.signUp(
+          _email.text.trim(),
+          _password.text,
+          _displayName.text.isEmpty ? 'مستخدم' : _displayName.text,
+          _username.text,
+        );
+        // إيميل متسجل قبل كده: Supabase (مع تأكيد الإيميل) بيرجّع مستخدم
+        // من غير هويات ومن غير أي خطأ — يعني «نجح» والحساب مش جديد.
+        // من غير الفحص ده المستخدم بيفتكر إنه عمل حساب وهو لسه على
+        // الحساب القديم، ويفضل يدور على رسالة تأكيد مش هتيجي.
+        final identities = res.user?.identities;
+        if (identities != null && identities.isEmpty) {
+          if (mounted) {
+            setState(() {
+              _error = 'الإيميل ده متسجل قبل كده. ادخل بيه، أو استرجع كلمة السر لو نسيتها.';
+              _isSignUp = false;
+              _busy = false;
+            });
+          }
+          return;
+        }
+        if (res.session == null && mounted) {
+          setState(() {
+            _info = 'اتعمل الحساب. لو الإيميل محتاج تأكيد، افتح اللينك اللي اتبعتلك وبعدين ادخل.';
+            _isSignUp = false;
+          });
+        }
+      } else {
+        await widget.auth.signIn(_email.text.trim(), _password.text);
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = AuthService.arabicError(e);
+          // الإيميل مش متأكد؟ بنوري المستخدم طريق يبعت التأكيد تاني بدل
+          // ما يفضل واقف عند رسالة مفيش بعدها حاجة يعملها.
+          _needsConfirm = e is AuthException &&
+              e.message.toLowerCase().contains('email not confirmed');
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// إعادة إرسال لينك تأكيد الإيميل.
+  Future<void> _resendConfirm() async {
+    final email = _email.text.trim();
+    if (!email.contains('@')) {
+      setState(() => _error = 'اكتب الإيميل اللي سجلت بيه');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+      _info = null;
+    });
+    try {
+      await widget.auth.resendConfirmation(email);
+      if (!mounted) return;
+      setState(() {
+        _info = 'بعتنا لينك تأكيد جديد على $email. لو مش لاقيه، بص في مجلد الرسايل غير المرغوبة.';
+        _needsConfirm = false;
+      });
+    } catch (e) {
+      if (mounted) setState(() => _error = AuthService.arabicError(e));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+  ///
+  /// على الويب: نفس عنوان الصفحة (لازم يكون مسجّل في Redirect URLs).
+  /// على الموبايل: عنوان نسخة الويب، لأن اللينك بيفتح المتصفح — التطبيق
+  /// مفيهوش deep link، فمفيش طريقة اللينك يرجع للتطبيق نفسه.
+  Future<void> _sendResetLink() async {
+    final email = _email.text.trim();
+    if (!email.contains('@')) {
+      setState(() => _error = 'اكتب الإيميل اللي سجلت بيه');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+      _info = null;
+    });
+    try {
+      final redirect = kIsWeb
+          ? Uri.base.replace(query: '', fragment: '').toString()
+          : kWebAppUrl;
+      await widget.auth.sendPasswordResetLink(email, redirectTo: redirect);
+      if (!mounted) return;
+      setState(() => _info = kIsWeb
+          ? 'بعتنا لينك على $email. افتحه وحدد كلمة سر جديدة.'
+          : 'بعتنا لينك على $email. افتحه في المتصفح (بيفتح نسخة الويب)، '
+              'حدد كلمة سر جديدة، وبعدها ادخل بيها هنا.');
+    } catch (e) {
+      if (mounted) setState(() => _error = AuthService.arabicError(e));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// قواعد الاستخدام: اللي التطبيق بيعمله ببياناتك، والحاجات اللي
+  /// ممنوعة. مختصرة وحقيقية — مفيش كلام قانوني مش متأكدين منه.
+  void _showRules() {
+    showAppSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: SingleChildScrollView(
+          padding: EdgeInsetsDirectional.fromSTEB(
+            sheetContext.spacing.xl,
+            0,
+            sheetContext.spacing.xl,
+            sheetContext.spacing.xl,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text('قواعد الاستخدام', style: sheetContext.texts.titleMedium),
+              SizedBox(height: sheetContext.spacing.md),
+              for (final line in const <String>[
+                'اسمك واسم المستخدم وصورة بروفايلك بيظهروا للناس اللي بتكلمهم.',
+                'رسايلك بتتخزن على سيرفر التطبيق عشان توصل للطرف التاني وأجهزتك.',
+                'رقم موبايلك مش مطلوب. لو ربطته، بيتحوّل لبصمة على جهازك — '
+                    'الرقم نفسه مش بيتبعت ولا بيتخزن في أي مكان.',
+                'ممنوع الإزعاج أو الرسايل الجماعية. الحظر والإبلاغ موجودين في '
+                    'كل محادثة.',
+                'تقدر تحذف حسابك في أي وقت من الإعدادات، وبيمسح بياناتك.',
+              ])
+                Padding(
+                  padding: EdgeInsetsDirectional.only(
+                      bottom: sheetContext.spacing.sm),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text('•  ', style: sheetContext.texts.bodyMedium),
+                      Expanded(
+                        child: Text(line,
+                            style: sheetContext.texts.bodyMedium
+                                ?.copyWith(height: 1.5)),
+                      ),
+                    ],
+                  ),
+                ),
+              SizedBox(height: sheetContext.spacing.md),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  onPressed: () => Navigator.of(sheetContext).pop(),
+                  child: const Text('تمام'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(Space.u24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: Layout.maxWidthForm),
+              child: Form(
+              key: _formKey,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Center(
+                    child: AppLogo(
+                      size: 76,
+                      color: context.colors.primary,
+                    ),
+                  ),
+                  const SizedBox(height: Space.u16),
+                  Text(
+                    appBranding.appName,
+                    textAlign: TextAlign.center,
+                    style: context.texts.titleLarge,
+                  ),
+                  const SizedBox(height: Space.u8),
+                  Text(
+                    appBranding.tagline,
+                    textAlign: TextAlign.center,
+                    style: context.texts.bodySmall,
+                  ),
+                  const SizedBox(height: Space.u24),
+                  OutlinedButton.icon(
+                    onPressed: _googleBusy || _busy ? null : _google,
+                    icon: _googleBusy
+                        ? SizedBox(
+                            height: 18,
+                            width: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: context.colors.primary,
+                            ),
+                          )
+                        : const Icon(Icons.account_circle_outlined, size: 22),
+                    label: Text(
+                      googleSignInConfigured
+                          ? 'الدخول بجوجل'
+                          : 'الدخول بجوجل (هيتظبط قريب)',
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size.fromHeight(50),
+                      foregroundColor: context.colors.primary,
+                      side: BorderSide(color: context.colors.border),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(context.radii.md),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: Space.u20),
+                  Row(
+                    children: [
+                      Expanded(child: Divider(color: context.colors.border)),
+                      Padding(
+                        padding: EdgeInsets.symmetric(horizontal: context.spacing.md),
+                        child: Text('أو بالإيميل', style: context.texts.bodySmall),
+                      ),
+                      Expanded(child: Divider(color: context.colors.border)),
+                    ],
+                  ),
+                  const SizedBox(height: Space.u20),
+
+                  if (_isSignUp) ...[
+                    TextFormField(
+                      controller: _displayName,
+                      textInputAction: TextInputAction.next,
+                      decoration: const InputDecoration(labelText: 'اسمك', hintText: 'الاسم اللي هيشوفوه'),
+                      validator: (v) {
+                        if (v == null || v.trim().isEmpty) return 'اكتب اسمك';
+                        if (v.trim().length > 40) return 'الاسم طويل أوي';
+                        return null;
+                      },
+                    ),
+                    const SizedBox(height: Space.u12),
+                    TextFormField(
+                      controller: _username,
+                      textInputAction: TextInputAction.next,
+                      textDirection: TextDirection.ltr,
+                      decoration: const InputDecoration(
+                        labelText: 'اسم المستخدم',
+                        hintText: 'abdullah_99',
+                        prefixText: '@',
+                        helperText:
+                            'من ٣ لـ ٢٠ حرف: حروف إنجليزي صغيرة وأرقام و _ بس',
+                      ),
+                      validator: (v) {
+                        final value = (v ?? '').trim().toLowerCase();
+                        if (value.isEmpty) return 'اختار اسم مستخدم';
+                        if (value.length < 3 || value.length > 20) return 'اسم المستخدم من ٣ لـ ٢٠ حرف';
+                        if (!RegExp(r'^[a-z0-9_]+$').hasMatch(value)) {
+                          return 'حروف إنجليزي صغيرة وأرقام و _ بس';
+                        }
+                        return null;
+                      },
+                    ),
+                    const SizedBox(height: Space.u12),
+                  ],
+
+                  TextFormField(
+                    controller: _email,
+                    keyboardType: TextInputType.emailAddress,
+                    textInputAction: TextInputAction.next,
+                    textDirection: TextDirection.ltr,
+                    // ملء تلقائي من المتصفح/النظام، ومن غير تصحيح تلقائي
+                    // أو مسافات: المسافة جوه الإيميل كانت بتخليه «مش
+                    // صحيح» من غير ما المستخدم يشوفها.
+                    autofillHints: const <String>[AutofillHints.email],
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    inputFormatters: <TextInputFormatter>[
+                      FilteringTextInputFormatter.deny(RegExp(r'\s')),
+                    ],
+                    decoration: const InputDecoration(labelText: 'الإيميل', hintText: 'you@example.com'),
+                    validator: (v) {
+                      final value = (v ?? '').trim();
+                      if (value.isEmpty) return 'اكتب الإيميل';
+                      if (!value.contains('@') || !value.contains('.')) return 'الإيميل مش صحيح';
+                      return null;
+                    },
+                  ),
+                  const SizedBox(height: Space.u12),
+
+                  TextFormField(
+                    controller: _password,
+                    obscureText: !_showPassword,
+                    autofillHints: <String>[
+                      _isSignUp
+                          ? AutofillHints.newPassword
+                          : AutofillHints.password,
+                    ],
+                    textInputAction: TextInputAction.done,
+                    textDirection: TextDirection.ltr,
+                    decoration: InputDecoration(
+                      labelText: 'كلمة السر',
+                      hintText: '٦ حروف على الأقل',
+                      suffixIcon: IconButton(
+                        tooltip: _showPassword
+                            ? 'إخفاء كلمة السر'
+                            : 'إظهار كلمة السر',
+                        icon: Icon(_showPassword
+                            ? Icons.visibility_off_outlined
+                            : Icons.visibility_outlined),
+                        onPressed: () =>
+                            setState(() => _showPassword = !_showPassword),
+                      ),
+                    ),
+                    onFieldSubmitted: (_) => _busy ? null : _submit(),
+                    validator: (v) {
+                      if ((v ?? '').isEmpty) return 'اكتب كلمة السر';
+                      if ((v ?? '').length < 6) return 'كلمة السر قصيرة';
+                      return null;
+                    },
+                  ),
+
+                  if (_isSignUp) ...[
+                    const SizedBox(height: Space.u12),
+                    TextFormField(
+                      controller: _confirm,
+                      obscureText: !_showPassword,
+                      textInputAction: TextInputAction.done,
+                      textDirection: TextDirection.ltr,
+                      decoration:
+                          const InputDecoration(labelText: 'أكد كلمة السر'),
+                      validator: (v) {
+                        if ((v ?? '').isEmpty) return 'أكد كلمة السر';
+                        if (v != _password.text) {
+                          return 'الكلمتين مش زي بعض';
+                        }
+                        return null;
+                      },
+                    ),
+                  ],
+                  // استرجاع كلمة السر مكانه تحت حقل الباسورد مباشرة — ده
+                  // اللي بيدوّر عليه اللي نسيها، مش تحت زرار الدخول.
+                  if (!_isSignUp &&
+                      (passwordResetWithCode || passwordResetWithLink))
+                    Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: TextButton(
+                        onPressed: _busy
+                            ? null
+                            : (passwordResetWithCode
+                                ? () => showAppSheet<void>(
+                                      context: context,
+                                      isScrollControlled: true,
+                                      builder: (_) => ForgotPasswordSheet(
+                                        auth: widget.auth,
+                                        initialEmail: _email.text,
+                                      ),
+                                    )
+                                : _sendResetLink),
+                        child: const Text('نسيت كلمة السر؟'),
+                      ),
+                    ),
+
+                  if (_error != null) ...[
+                    const SizedBox(height: Space.u16),
+                    Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        _error!,
+                        style: context.texts.labelMedium?.copyWith(
+                          color: context.colors.danger,
+                          height: 1.5,
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  ],
+                  if (_info != null) ...[
+                    const SizedBox(height: Space.u16),
+                    Text(
+                      _info!,
+                      style: context.texts.labelMedium?.copyWith(
+                        color: context.colors.primary,
+                        height: 1.5,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                  ],
+
+                  if (_needsConfirm) ...[
+                    TextButton(
+                      onPressed: _busy ? null : _resendConfirm,
+                      child: const Text('ابعت لينك التأكيد تاني'),
+                    ),
+                  ],
+                  if (_isSignUp) ...[
+                    const SizedBox(height: Space.u16),
+                    Center(
+                      child: Wrap(
+                        alignment: WrapAlignment.center,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: <Widget>[
+                          Text('بإنشائك حساب، أنت موافق على',
+                              style: context.texts.bodySmall),
+                          TextButton(
+                            onPressed: _showRules,
+                            child: const Text('قواعد الاستخدام'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: Space.u24),
+                  FilledButton(
+                    onPressed: _busy ? null : _submit,
+                    child: _busy
+                        ? SizedBox(
+                            height: 22,
+                            width: 22,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: context.colors.onPrimary,
+                            ),
+                          )
+                        : Text(_isSignUp ? 'إنشاء حساب' : 'دخول'),
+                  ),
+                  const SizedBox(height: Space.u4),
+                  const SizedBox(height: Space.u8),
+                  TextButton(
+                    onPressed: _busy
+                        ? null
+                        : () => setState(() {
+                              _isSignUp = !_isSignUp;
+                              _error = null;
+                              _info = null;
+                              _needsConfirm = false;
+                              // فورم جديد = مفيش رسايل خطأ معلّقة من
+                              // الشاشة التانية، والقيم المكتوبة بتفضل.
+                              _formKey = GlobalKey<FormState>();
+                            }),
+                    child: Text(_isSignUp ? 'عندي حساب بالفعل — دخول' : 'معنديش حساب — أعمل واحد'),
+                  ),
+                  const SizedBox(height: Space.u8),
+                  Text(
+                    'الدخول بالإيميل بس. مفيش رسايل SMS ومش مطلوب رقم موبايل.',
+                    textAlign: TextAlign.center,
+                    style: context.texts.bodySmall,
+                  ),
+                ],
+              ),
+            ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

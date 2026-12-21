@@ -1,0 +1,229 @@
+import '../video_media.dart';
+
+/// حالة الرسالة وهي لسه على الجهاز (مش موجودة في الداتابيز).
+///
+/// الرسالة بتتحط في القايمة فورًا بحالة [sending] قبل ما السيرفر يرد،
+/// فالمستخدم بيشوف رسالته في نفس اللحظة. [failed] بتفضل ظاهرة بزر إعادة
+/// محاولة — الرسالة الفاشلة مش بتختفي.
+enum MessageStatus { sending, sent, failed }
+
+/// رسالة واحدة في محادثة.
+///
+/// seq: رقم متزايد لكل محادثة، بيتحسب في الداتابيز (تريجر)، ومستخدم
+/// في الترتيب والـ pagination بدل created_at.
+class ChatMessage {
+  const ChatMessage({
+    required this.id,
+    required this.chatId,
+    required this.seq,
+    required this.senderId,
+    required this.content,
+    required this.createdAt,
+    this.type = 'text',
+    this.editedAt,
+    this.deletedAt,
+    this.expiresAt,
+    this.replyTo,
+    this.metadata,
+    this.revision = 0,
+    this.clientMsgId,
+    this.localStatus,
+  });
+
+  final String id;
+  final String chatId;
+  final int seq;
+  final String senderId;
+  final String content;
+  final String type;
+  final DateTime createdAt;
+  final DateTime? editedAt;
+  final DateTime? deletedAt;
+
+  /// لحظة اختفاء الرسالة (رسائل المحادثة المختفية).
+  ///
+  /// بيجي من السيرفر: `created_at + إعداد المحادثة وقت الإرسال`، يعني العدّاد
+  /// بيبدأ من لحظة الإرسال. `null` = الرسالة مش بتختفي.
+  final DateTime? expiresAt;
+
+  /// الرسالة المردود عليها (uuid) — الحماية في الداتابيز بتتحقق إنها
+  /// في نفس المحادثة.
+  final String? replyTo;
+
+  /// بيانات المرفق: path/name/size/mime/width/height.
+  final Map<String, dynamic>? metadata;
+
+  /// عدّاد المزامنة: بيتغير عند الإنشاء والتعديل والحذف.
+  /// الترتيب على الشاشة بيفضل بالـ seq؛ الـ revision للمزامنة بس.
+  final int revision;
+
+  /// الـ id اللي العميل ولّده للسيرفر — بيمنع التكرار وبيربط الرسالة
+  /// المؤقتة اللي على الشاشة باللي رجعت من الداتابيز.
+  final String? clientMsgId;
+
+  /// حالة محلية بس: sending / failed. null يعني رسالة مؤكدة من السيرفر.
+  final MessageStatus? localStatus;
+
+  /// رسالة لسه ما وصلتش السيرفر (معرّفها محلي).
+  bool get isLocal => localStatus != null;
+
+  /// صاحب الرسالة حساب اتحذف (sender_id بقى null في الداتابيز).
+  bool get isDeletedSender => senderId.isEmpty;
+
+  /// مسار المرفق جوه التخزين.
+  ///
+  /// المصدر الأول `metadata['path']` (المسار الكامل). رسائل قديمة كانت
+  /// بتحفظ المسار في `content` نفسه، فبنسقط عليه — بشرط إنه يشبه مسار
+  /// فعلًا: اسم ملف لوحده بيتسبب في `400 bad_path` من `media-read-url`،
+  /// ومفيش ميديا هتشتغل بيه، فالأفضل نرجّع null بدل طلب فاشل.
+  String? get attachmentPath {
+    final stored = metadata?['path'];
+    if (stored is String && stored.trim().isNotEmpty) return stored.trim();
+    final fallback = content.trim();
+    return VideoMedia.looksLikeStoragePath(fallback) ? fallback : null;
+  }
+  String? get attachmentName => metadata?['name'] as String?;
+  String? get attachmentMime => metadata?['mime'] as String?;
+  int get attachmentSize => (metadata?['size'] as num?)?.toInt() ?? 0;
+
+  bool get isImage => type == 'image';
+  bool get isFile => type == 'file';
+  bool get isVoice => type == 'voice';
+
+  /// فيديو قابل للتشغيل.
+  ///
+  /// نوعه في الداتابيز 'file' — أنواع الرسايل المسموحة مفيهاش 'video' —
+  /// والفرق في الـ mime: أي فيديو مسجّل كـ video/* بيتعرض بمشغل جوه الشات.
+  /// الفيديو اللي أكبر من الحد بيتحول لمرفق عادي، وبيتعلّم بـ
+  /// `playable = false` في الـ metadata.
+  bool get isVideo =>
+      metadata?['playable'] != false &&
+      (type == 'video' ||
+          (type == 'file' && VideoMedia.isVideoMime(attachmentMime)));
+
+  /// مسار الصورة المصغرة للفيديو (ملف منفصل في نفس الباكت).
+  String? get thumbnailPath => metadata?['thumb'] as String?;
+
+  /// طول الفيديو بالملي ثانية، لو كان معروف وقت الإرسال.
+  ///
+  /// `duration_ms` هو المفتاح الحالي (نفس اسم عمود الحالات)، و`duration`
+  /// بالثواني بيفضل مقروء للرسايل القديمة.
+  int get videoDurationMs {
+    final ms = (metadata?['duration_ms'] as num?)?.toDouble() ?? 0;
+    if (ms > 0) return ms.round();
+    final seconds = (metadata?['duration'] as num?)?.toDouble() ?? 0;
+    return (seconds * 1000).round();
+  }
+
+  /// طول الفيديو بالثواني (لشارة الفقاعة).
+  int get videoSeconds {
+    final ms = videoDurationMs;
+    return ms <= 0 ? 0 : (ms / 1000).round();
+  }
+
+  /// ملصق: بيتعرض من غير فقاعة، والحجم ثابت.
+  bool get isSticker => type == 'sticker';
+
+  /// باكت الملصق (لو رسالة ملصق).
+  String? get stickerPackId => metadata?['pack_id'] as String?;
+
+  /// رسالة محوّلة من محادثة تانية.
+  ///
+  /// العلامة بتتخزن في الـ metadata (`forwarded: true`) — مفيش عمود جديد،
+  /// والرسالة المحوّلة هي رسالة عادية بنفس المحتوى ونفس مسار المرفق،
+  /// فالملف ما بيتكررش في التخزين لما نفس الصورة تتحوّل عشر مرات.
+  bool get isForwarded => metadata?['forwarded'] == true;
+
+  /// طول الرسالة الصوتية بالثواني (من الـ metadata).
+  int get voiceSeconds =>
+      ((metadata?['duration'] as num?)?.toDouble() ?? 0).round();
+
+  bool get isDeleted => deletedAt != null;
+
+  /// الرسالة عدّى وقتها. السيرفر كمان بيخفيها بـRLS في نفس اللحظة، فده
+  /// للعرض المحلي بس (كاش/جهاز كان offline).
+  bool isExpiredAt(DateTime now) =>
+      expiresAt != null && !expiresAt!.isAfter(now);
+
+  /// الوقت الباقي قبل الاختفاء، أو null لو الرسالة مش بتختفي.
+  Duration? timeLeftAt(DateTime now) {
+    final at = expiresAt;
+    if (at == null) return null;
+    final left = at.difference(now);
+    return left.isNegative ? Duration.zero : left;
+  }
+
+  /// المرفق اتشال من التخزين (سياسة المساحة للمستخدم المجاني).
+  ///
+  /// الرسالة نفسها باقية والنص بيتقرأ — اللي بيتشال هو الملف بس. لازم
+  /// نعرضها كده بهدوء بدل ما نحاول ننزّل حاجة مش موجودة.
+  bool get mediaExpired => metadata?['media_expired'] == true;
+
+  ChatMessage copyWith({
+    String? content,
+    DateTime? editedAt,
+    DateTime? deletedAt,
+    int? revision,
+    Map<String, dynamic>? metadata,
+    MessageStatus? localStatus,
+  }) =>
+      ChatMessage(
+        id: id,
+        chatId: chatId,
+        seq: seq,
+        senderId: senderId,
+        content: content ?? this.content,
+        type: type,
+        createdAt: createdAt,
+        editedAt: editedAt ?? this.editedAt,
+        deletedAt: deletedAt ?? this.deletedAt,
+        expiresAt: expiresAt,
+        replyTo: replyTo,
+        metadata: metadata ?? this.metadata,
+        revision: revision ?? this.revision,
+        clientMsgId: clientMsgId,
+        localStatus: localStatus ?? this.localStatus,
+      );
+
+  factory ChatMessage.fromMap(Map<String, dynamic> map) {
+    final created = map['created_at'];
+    final edited = map['edited_at'];
+    final deleted = map['deleted_at'];
+    final expires = map['expires_at'];
+    return ChatMessage(
+      id: map['id'] as String,
+      chatId: map['chat_id'] as String,
+      seq: (map['seq'] as num?)?.toInt() ?? 0,
+      senderId: (map['sender_id'] as String?) ?? '',
+      content: (map['content'] as String?) ?? '',
+      type: (map['type'] as String?) ?? 'text',
+      createdAt: created is String ? (DateTime.tryParse(created)?.toLocal() ?? DateTime.now()) : DateTime.now(),
+      editedAt: edited is String ? DateTime.tryParse(edited)?.toLocal() : null,
+      deletedAt: deleted is String ? DateTime.tryParse(deleted)?.toLocal() : null,
+      expiresAt: expires is String ? DateTime.tryParse(expires)?.toLocal() : null,
+      revision: (map['revision'] as num?)?.toInt() ?? 0,
+      replyTo: map['reply_to'] as String?,
+      clientMsgId: map['client_msg_id'] as String?,
+      metadata: map['metadata'] is Map
+          ? Map<String, dynamic>.from(map['metadata'] as Map)
+          : null,
+    );
+  }
+
+  Map<String, dynamic> toLocalJson() => <String, dynamic>{
+        'id': id,
+        'chat_id': chatId,
+        'seq': seq,
+        'sender_id': senderId,
+        'content': content,
+        'type': type,
+        'created_at': createdAt.toIso8601String(),
+        'edited_at': editedAt?.toIso8601String(),
+        'deleted_at': deletedAt?.toIso8601String(),
+        'expires_at': expiresAt?.toIso8601String(),
+        'revision': revision,
+        'reply_to': replyTo,
+        'metadata': metadata,
+        'client_msg_id': clientMsgId,
+      };
+}

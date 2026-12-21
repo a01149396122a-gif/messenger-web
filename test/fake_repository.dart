@@ -1,0 +1,929 @@
+import 'dart:async';
+
+import 'package:messenger/data/chat_repository.dart';
+import 'package:messenger/data/message_delivery.dart';
+import 'package:messenger/data/contact_match_service.dart';
+import 'package:messenger/data/models/app_user.dart';
+import 'package:messenger/data/models/avatar_update.dart';
+import 'package:messenger/data/models/chat_summary.dart';
+import 'package:messenger/data/saved_chat.dart';
+import 'package:messenger/data/models/message.dart';
+import 'package:messenger/data/models/privacy_settings.dart';
+import 'package:messenger/data/models/profile_card.dart';
+
+/// ريبو في الذاكرة للاختبارات: بيسجّل كل نداء، وبيرجّع بيانات ثابتة
+/// من غير أي شبكة. الهدف إن الاختبار يشغّل الشاشات الحقيقية، مش نسخة
+/// منها.
+class FakeRepository implements ChatRepository {
+
+  FakeRepository({
+    List<ChatSummary>? chats,
+    Map<String, List<ChatMessage>>? messages,
+    this.me = const AppUser(
+      id: 'me',
+      username: 'abdullah',
+      displayName: 'عبدالله',
+      onboarded: true,
+    ),
+  })  : _chats = chats ?? <ChatSummary>[],
+        _messages = messages ?? <String, List<ChatMessage>>{};
+
+  final AppUser me;
+  final List<ChatSummary> _chats;
+  final Map<String, List<ChatMessage>> _messages;
+
+  /// كل نداء اتسجل — الاختبار بيتأكد إن الزرار عمل حاجة فعلًا.
+  final List<String> calls = <String>[];
+
+  final Set<String> starred = <String>{};
+  /// أسماء محجوزة في الاختبارات.
+  final Set<String> takenUsernames = <String>{};
+  final Set<String> cleared = <String>{};
+  final Set<String> left = <String>{};
+  final Map<String, String> renamed = <String, String>{};
+  final List<ChatMessage> sent = <ChatMessage>[];
+  /// حالة «رقمي مربوط» اللي بترجّعها myPhoneLinked().
+  bool phoneLinked = false;
+  int _seq = 100;
+
+  @override
+  Future<ChatSummary?> loadChat(String chatId) async {
+    calls.add('loadChat:$chatId');
+    for (final chat in _chats) {
+      if (chat.id == chatId) return chat;
+    }
+    return null;
+  }
+
+  @override
+  Future<List<ChatSummary>> loadChats({int offset = 0, int limit = 50}) async {
+    calls.add('loadChats:$offset');
+    if (offset >= _chats.length) return <ChatSummary>[];
+    final end = (offset + limit) > _chats.length ? _chats.length : offset + limit;
+    return _chats.sublist(offset, end);
+  }
+
+  @override
+  Future<void> setChatWallpaper({
+    required String chatId,
+    Map<String, dynamic>? wallpaper,
+  }) async {
+    wallpapers[chatId] = wallpaper;
+  }
+
+  final Map<String, Map<String, dynamic>?> wallpapers = <String, Map<String, dynamic>?>{};
+
+  @override
+  Future<Map<String, ChatFlags>> loadChatFlags() async {
+    calls.add('loadChatFlags');
+    return <String, ChatFlags>{};
+  }
+
+  /// الاختبار بيتحكم فيها لو حب يمتحن مسار التعافي.
+  bool channelSubscribed = true;
+  bool realtimeConnected = true;
+
+  @override
+  bool get isRealtimeConnected => realtimeConnected;
+
+  @override
+  Future<bool> ensureChatChannelSubscribed(String chatId) async {
+    calls.add('ensureChatChannel:$chatId');
+    channelSubscribed = true;
+    return true;
+  }
+
+  /// إشارات «بيكتب» و«قرأ» اللي الاختبار بيبعت بيها أحداث.
+  final StreamController<Map<String, dynamic>> typingController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final StreamController<Map<String, dynamic>> receiptController =
+      StreamController<Map<String, dynamic>>.broadcast();
+
+  @override
+  Stream<Map<String, dynamic>> typingSignals(String chatId) =>
+      typingController.stream;
+
+  @override
+  Stream<Map<String, dynamic>> readReceiptSignals(String chatId) =>
+      receiptController.stream;
+
+  /// إشارات التسليم — الاختبار بيحط فيها أرقام وبيشوف العلامة.
+  final StreamController<Map<String, dynamic>> deliveryController =
+      StreamController<Map<String, dynamic>>.broadcast();
+
+  @override
+  Stream<Map<String, dynamic>> deliveryReceiptSignals(String chatId) =>
+      deliveryController.stream;
+  /// إعدادات الرسائل المختفية اللي الاختبار بيغيّرها.
+  final Map<String, int> disappearing = <String, int>{};
+  final StreamController<Map<String, dynamic>> disappearingController =
+      StreamController<Map<String, dynamic>>.broadcast();
+
+  @override
+  Stream<Map<String, dynamic>> disappearingSignals(String chatId) =>
+      disappearingController.stream;
+
+  @override
+  Future<void> setChatDisappearing(String chatId, int seconds) async {
+    calls.add('setChatDisappearing:$chatId:$seconds');
+    disappearing[chatId] = seconds;
+  }
+
+  @override
+  Future<void> sendTypingSignal(String chatId) async {
+    calls.add('sendTypingSignal:$chatId');
+  }
+
+  @override
+  bool isChatChannelSubscribed(String chatId) => channelSubscribed;
+
+  @override
+  Stream<List<ChatMessage>> watchMessages(
+    String chatId, {
+    int limit = 30,
+    int afterSeq = 0,
+    int afterRevision = 0,
+  }) {
+    calls.add('watchMessages');
+    // الاختبار اللي محتاج يبعت رسالة جديدة واللستة مفتوحة بيحط controller
+    // هنا، ويضيف عليه اللي هو عايزه في أي وقت.
+    final live = watchController;
+    if (live != null) return live.stream;
+    final list = _messages[chatId] ?? <ChatMessage>[];
+    if (!emitOnWatch) return const Stream<List<ChatMessage>>.empty();
+    return Stream<List<ChatMessage>>.value(list);
+  }
+
+  @override
+  Future<List<ChatMessage>> refreshRecent({required String chatId, int count = 50}) async {
+    calls.add('refreshRecent');
+    return _messages[chatId] ?? <ChatMessage>[];
+  }
+
+  @override
+  Future<List<ChatMessage>> loadAround({
+    required String chatId,
+    int? seq,
+    String? messageId,
+    int before = 25,
+    int after = 15,
+  }) async {
+    final all = (_messages[chatId] ?? <ChatMessage>[])
+        .where((m) => m.chatId == chatId)
+        .toList()
+      ..sort((a, b) => a.seq.compareTo(b.seq));
+    var anchor = seq;
+    if (anchor == null && messageId != null) {
+      for (final m in all) {
+        if (m.id == messageId) anchor = m.seq;
+      }
+    }
+    final at = anchor;
+    if (at == null) return <ChatMessage>[];
+    return all
+        .where((m) => m.seq <= at + after && m.seq >= at - before)
+        .toList();
+  }
+
+  /// عناصر المعرض في الاختبارات: نفس ترشيح السيرفر بالظبط (النوع + الـmime
+  /// للفيديو)، وبنفس ترتيبه (seq تنازلي) وبنفس الترقيم.
+  @override
+  Future<GalleryPage> loadGallery({
+    required String chatId,
+    required GalleryKind kind,
+    int offset = 0,
+    int limit = 60,
+  }) async {
+    calls.add('loadGallery:${kind.name}:$offset');
+    final all = <ChatMessage>[
+      for (final message in _messages[chatId] ?? const <ChatMessage>[])
+        if (!message.isDeleted && _inGallery(kind, message)) message,
+    ]..sort((a, b) => b.seq.compareTo(a.seq));
+    return GalleryPage(
+      items: all.skip(offset).take(limit).toList(growable: false),
+      total: all.length,
+    );
+  }
+
+  bool _inGallery(GalleryKind kind, ChatMessage message) {
+    switch (kind) {
+      case GalleryKind.image:
+        return message.type == 'image';
+      case GalleryKind.voice:
+        return message.type == 'voice';
+      case GalleryKind.video:
+        return message.type == 'file' &&
+            (message.attachmentMime ?? '').startsWith('video/');
+      case GalleryKind.file:
+        return message.type == 'file' &&
+            !(message.attachmentMime ?? '').startsWith('video/');
+      case GalleryKind.link:
+        return message.type == 'text' && message.content.contains('http');
+    }
+  }
+
+  @override
+  Future<List<ChatMessage>> loadOlder({
+    required String chatId,
+    required int beforeSeq,
+    int limit = 50,
+  }) async {
+    calls.add('loadOlder');
+    return <ChatMessage>[];
+  }
+
+  @override
+  Future<List<ChatMessage>> loadNewer({
+    required String chatId,
+    required int afterSeq,
+    int limit = 50,
+  }) async {
+    calls.add('loadNewer');
+    return <ChatMessage>[];
+  }
+
+  /// لو مش null: الإرسال بيستنى الـ completer — لاختبار الإرسال المتفائل.
+  Completer<void>? sendGate;
+
+  /// الصفوف اللي `fetchMessage` بيرجّعها (بتحاكي الداتابيز).
+  final Map<String, ChatMessage> storedMessages = <String, ChatMessage>{};
+
+  @override
+  Future<ChatMessage?> fetchMessage({
+    required String chatId,
+    required String messageId,
+  }) async {
+    calls.add('fetchMessage:$messageId');
+    return storedMessages[messageId];
+  }
+
+  /// لو مش null: الإرسال بيرمي الخطأ ده مرة واحدة وبعدين يتشال.
+  Object? sendError;
+
+  /// خطأ مخصص لنص معيّن (بيتشال بعد أول استخدام) — عشان اختبار إن رفض
+  /// رسالة واحدة مش بيوقف باقي الطابور.
+  final Map<String, Object> sendErrors = <String, Object>{};
+
+  @override
+  Future<ChatMessage?> sendMessage({
+    required String chatId,
+    required String senderId,
+    required String text,
+    String? clientMsgId,
+    String type = 'text',
+    Map<String, dynamic>? metadata,
+    String? replyTo,
+  }) async {
+    calls.add('sendMessage:$text');
+    final perText = sendErrors.remove(text);
+    if (perText != null) throw perText;
+    final gate = sendGate;
+    if (gate != null) await gate.future;
+    final error = sendError;
+    if (error != null) {
+      sendError = null;
+      throw error;
+    }
+    final message = ChatMessage(
+      id: 'm${_seq + 1}',
+      chatId: chatId,
+      seq: ++_seq,
+      senderId: senderId,
+      content: text,
+      type: type,
+      createdAt: DateTime.now(),
+      metadata: metadata,
+      replyTo: replyTo,
+    );
+    sent.add(message);
+    (_messages[chatId] ??= <ChatMessage>[]).add(message);
+    return message;
+  }
+
+  @override
+  Future<void> editMessage({
+    required String chatId,
+    required String messageId,
+    required String text,
+  }) async {
+    calls.add('editMessage:$messageId:$text');
+  }
+
+  @override
+  Future<void> deleteMessage({required String chatId, required String messageId}) async {
+    calls.add('deleteMessage:$messageId');
+  }
+
+  @override
+  Future<int> markRead({required String chatId, required int seq}) async {
+    calls.add('markRead:$seq');
+    final error = markReadError;
+    if (error != null) {
+      markReadError = null;
+      throw error;
+    }
+    return seq;
+  }
+
+  /// خطأ مرة واحدة على markRead — لمحاكاة نت قطع في اللحظة الغلط.
+  Object? markReadError;
+
+  /// أعلى رقم قرأه الطرف التاني — الاختبار بيحطه عشان يشوف لون العلامة.
+  int readCeiling = 0;
+
+  /// false = القناة الحية ما بتبعتش حاجة (زي شات مفتوح من غير رسالة جديدة).
+  bool emitOnWatch = true;
+
+  /// قناة حية يدوية: لو موجودة، `watchMessages` بيرجّعها بدل اللستة
+  /// الثابتة، فالاختبار يقدر يدفع رسايل جديدة وقت ما يحب.
+  StreamController<List<ChatMessage>>? watchController;
+
+  @override
+  Future<int> fetchReadCeiling(String chatId) async => readCeiling;
+
+  /// آخر رقم وصل جهاز الطرف التاني.
+  int deliveredCeiling = 0;
+
+  @override
+  Future<int> markDelivered({required String chatId, required int seq}) async {
+    calls.add('markDelivered:$seq');
+    if (seq > deliveredCeiling) deliveredCeiling = seq;
+    return seq;
+  }
+
+  @override
+  Future<ReceiptCeilings> fetchCeilings(String chatId) async =>
+      ReceiptCeilings(delivered: deliveredCeiling, read: readCeiling);
+
+  @override
+  Future<List<ChatMessage>> searchMessages({
+    required String chatId,
+    required String query,
+    int limit = 50,
+  }) async {
+    calls.add('searchMessages:$query');
+    final list = _messages[chatId] ?? <ChatMessage>[];
+    return list.where((m) => m.content.contains(query)).toList();
+  }
+
+  @override
+  Future<void> starMessage(String messageId) async {
+    calls.add('starMessage:$messageId');
+    starred.add(messageId);
+  }
+
+  @override
+  Future<void> unstarMessage(String messageId) async {
+    calls.add('unstarMessage:$messageId');
+    starred.remove(messageId);
+  }
+
+  final Map<String, ReactionSummary> reactions = <String, ReactionSummary>{};
+
+  @override
+  Future<Map<String, ReactionSummary>> loadReactions({
+    required String chatId,
+    required List<String> messageIds,
+  }) async {
+    calls.add('loadReactions');
+    return Map<String, ReactionSummary>.from(reactions);
+  }
+
+  @override
+  Future<String?> toggleReaction({required String messageId, required String emoji}) async {
+    calls.add('toggleReaction:$messageId:$emoji');
+    final current = reactions[messageId];
+    final counts = Map<String, int>.from(current?.counts ?? <String, int>{});
+    final reactors = <String, List<String>>{
+      for (final entry in (current?.reactors ?? const <String, List<String>>{}).entries)
+        entry.key: List<String>.from(entry.value),
+    };
+
+    void drop(String who) {
+      final left = (counts[who] ?? 1) - 1;
+      if (left <= 0) {
+        counts.remove(who);
+      } else {
+        counts[who] = left;
+      }
+      reactors[who]?.remove('me');
+      if (reactors[who]?.isEmpty ?? false) reactors.remove(who);
+    }
+
+    if (current?.mine == emoji) {
+      drop(emoji);
+      reactions[messageId] =
+          ReactionSummary(counts: counts, mine: null, reactors: reactors);
+      return null;
+    }
+    final previous = current?.mine;
+    if (previous != null) drop(previous);
+    counts[emoji] = (counts[emoji] ?? 0) + 1;
+    reactors.putIfAbsent(emoji, () => <String>[]).add('me');
+    reactions[messageId] =
+        ReactionSummary(counts: counts, mine: emoji, reactors: reactors);
+    return emoji;
+  }
+
+  @override
+  Stream<String> watchReactionChanges(String chatId) => const Stream<String>.empty();
+
+  @override
+  Stream<String> watchPinnedChanges(String chatId) => const Stream<String>.empty();
+
+  @override
+  Future<List<ChatMessage>> myStarredMessages() async {
+    calls.add('myStarredMessages');
+    final all = _messages.values.expand((e) => e);
+    return all.where((m) => starred.contains(m.id)).toList();
+  }
+
+  @override
+  Future<List<ChatMessage>> chatMediaMessages({
+    required String chatId,
+    int limit = 200,
+  }) async {
+    calls.add('chatMediaMessages:$chatId');
+    final all = _messages[chatId] ?? <ChatMessage>[];
+    final media = all.where((m) => m.type != 'text').toList()
+      ..sort((a, b) => b.seq.compareTo(a.seq));
+    return media.take(limit).toList();
+  }
+
+  @override
+  Future<void> clearChat(String chatId) async {
+    calls.add('clearChat:$chatId');
+    cleared.add(chatId);
+  }
+
+  final Set<String> blocked = <String>{};
+
+  @override
+  Future<void> blockUser(String uid) async {
+    blocked.add(uid);
+    calls.add('blockUser:$uid');
+  }
+
+  @override
+  Future<void> unblockUser(String uid) async {
+    blocked.remove(uid);
+    calls.add('unblockUser:$uid');
+  }
+
+  @override
+  Future<List<String>> myBlockedIds() async => blocked.toList();
+
+  @override
+  Future<List<AppUser>> blockedUsers() async {
+    calls.add('blockedUsers');
+    return <AppUser>[
+      for (final id in blocked)
+        AppUser(
+          id: id,
+          username: id == me.id ? me.username : id,
+          displayName: id == me.id ? me.displayName : 'صاحب',
+          onboarded: true,
+        ),
+    ];
+  }
+
+  @override
+  Future<int> myBlockedCount() async => blocked.length;
+
+  @override
+  Future<void> leaveChat(String chatId) async {
+    calls.add('leaveChat:$chatId');
+    left.add(chatId);
+  }
+
+  @override
+  Future<void> renameChat({required String chatId, required String title}) async {
+    calls.add('renameChat:$chatId:$title');
+    renamed[chatId] = title;
+  }
+
+  @override
+  Future<void> setChatMute(String chatId, DateTime? until) async {
+    calls.add('setChatMute:$chatId');
+  }
+
+  @override
+  Future<void> setChatPin(String chatId, bool pinned) async {
+    calls.add('setChatPin:$chatId:$pinned');
+  }
+
+  @override
+  Future<void> setChatArchived(String chatId, bool archived) async {
+    calls.add('setChatArchived:$chatId:$archived');
+  }
+
+  /// وصف المجموعة في الفيك — الاختبار بيحطه ويقراه.
+  final Map<String, String> descriptions = <String, String>{};
+
+  @override
+  Future<String?> chatDescription(String chatId) async {
+    calls.add('chatDescription:$chatId');
+    return descriptions[chatId];
+  }
+
+  @override
+  Future<void> setChatDescription({
+    required String chatId,
+    required String description,
+  }) async {
+    calls.add('setChatDescription:$chatId');
+    if (description.trim().isEmpty) {
+      descriptions.remove(chatId);
+    } else {
+      descriptions[chatId] = description.trim();
+    }
+  }
+
+  @override
+  Future<void> markUnread(String chatId) async {
+    calls.add('markUnread:$chatId');
+  }
+
+  @override
+  Future<void> setChatPhoto({required String chatId, String? path}) async {
+    calls.add('setChatPhoto:$chatId');
+  }
+
+  @override
+  Future<List<MessageSearchHit>> searchAllMessages(
+    String query, {
+    int limit = 30,
+    String? type,
+    String? senderId,
+    DateTime? from,
+    DateTime? to,
+  }) async {
+    calls.add('searchAllMessages:$query');
+    final q = query.trim().toLowerCase();
+    if (q.length < 2) return <MessageSearchHit>[];
+    final out = <MessageSearchHit>[];
+    for (final entry in _messages.entries) {
+      for (final m in entry.value) {
+        if (m.content.toLowerCase().contains(q)) {
+          out.add(MessageSearchHit(
+            messageId: m.id,
+            chatId: m.chatId,
+            chatTitle: '',
+            senderId: m.senderId,
+            senderName: '',
+            snippet: m.content,
+            createdAt: m.createdAt,
+          ));
+        }
+      }
+    }
+    return out.take(limit).toList();
+  }
+
+  final Map<String, List<String>> pinned = <String, List<String>>{};
+
+  @override
+  Future<List<ChatMessage>> pinnedMessages(String chatId) async {
+    final ids = pinned[chatId] ?? <String>[];
+    return <ChatMessage>[
+      for (final id in ids)
+        ...?_messages[chatId]?.where((m) => m.id == id),
+    ];
+  }
+
+  @override
+  Future<void> pinMessage({required String chatId, required String messageId}) async {
+    calls.add('pinMessage:$messageId');
+    (pinned[chatId] ??= <String>[]).insert(0, messageId);
+  }
+
+  @override
+  Future<void> unpinMessage({required String chatId, required String messageId}) async {
+    calls.add('unpinMessage:$messageId');
+    pinned[chatId]?.remove(messageId);
+  }
+
+  @override
+  Future<int> deleteMyMessages(List<String> messageIds) async {
+    calls.add('deleteMyMessages:${messageIds.length}');
+    var removed = 0;
+    for (final entry in _messages.entries) {
+      final before = entry.value.length;
+      entry.value.removeWhere((m) => messageIds.contains(m.id));
+      removed += before - entry.value.length;
+    }
+    return removed;
+  }
+
+  @override
+  Future<MessagePreview?> messagePreview(String messageId) async {
+    for (final entry in _messages.entries) {
+      for (final m in entry.value) {
+        if (m.id == messageId) {
+          return MessagePreview(
+            chatId: m.chatId,
+            senderName: 'مرسل',
+            preview: m.content,
+          );
+        }
+      }
+    }
+    return null;
+  }
+
+  @override
+  Future<void> setMemberRole({
+    required String chatId,
+    required String uid,
+    required ChatRole role,
+  }) async {
+    calls.add('setMemberRole:$uid:${role.name}');
+  }
+
+  @override
+  Future<void> removeMember({required String chatId, required String uid}) async {
+    calls.add('removeMember:$uid');
+  }
+
+  @override
+  Future<void> addMember({required String chatId, required String uid}) async {
+    calls.add('addMember:$uid');
+  }
+
+  @override
+  Future<AppUser?> findByUsername(String username) async {
+    calls.add('findByUsername:$username');
+    return const AppUser(id: 'friend', username: 'sara', displayName: 'سارة', onboarded: true);
+  }
+
+  @override
+  Future<String> createDirectChat(String otherUid) async {
+    calls.add('createDirectChat:$otherUid');
+    return 'chat-new';
+  }
+
+  @override
+  Future<String> createGroupChat(String title, List<String> memberUids) async {
+    calls.add('createGroupChat:$title');
+    return 'group-new';
+  }
+
+  @override
+  Future<AppUser?> getProfile(String uid) async => me;
+
+  @override
+  Future<void> touchLastSeen() async {}
+
+  /// آخر ظهور لكل مستخدم — الاختبار بيحطه قبل ما يفتح الشاشة.
+  final Map<String, DateTime?> lastSeen = <String, DateTime?>{};
+
+  @override
+  Future<DateTime?> lastSeenOf(String chatId, String uid) async {
+    calls.add('lastSeenOf:$uid');
+    return lastSeen[uid];
+  }
+
+  /// صور البروفايل في الريبو الوهمي: uid → مسار.
+  final Map<String, String?> avatars = <String, String?>{};
+
+  /// التغييرات اللحظية اللي الاختبار بيبعتّها.
+  final StreamController<AvatarUpdate> avatarUpdates =
+      StreamController<AvatarUpdate>.broadcast();
+
+  void emitAvatar(AvatarUpdate update) => avatarUpdates.add(update);
+
+  @override
+  Future<String?> publicAvatarPath(String uid) async {
+    calls.add('publicAvatarPath:$uid');
+    return avatars[uid];
+  }
+
+  @override
+  Future<void> updateAvatarPath(String? path) async {
+    calls.add('updateAvatarPath:$path');
+    avatars[me.id] = path;
+  }
+
+  @override
+  Stream<AvatarUpdate> watchAvatarUpdates() => avatarUpdates.stream;
+
+  Future<bool?> usernameAvailable(String username) async {
+    calls.add('usernameAvailable:$username');
+    return !takenUsernames.contains(username);
+  }
+
+  Future<String> renameUsername(String username) async {
+    calls.add('renameUsername:$username');
+    return username;
+  }
+
+  @override
+  Future<void> updateDisplayName(String uid, String displayName) async {
+    calls.add('updateDisplayName:$displayName');
+    savedDisplayName = displayName;
+  }
+
+  // ---------- الخصوصية والإعدادات ----------
+
+  /// الإعدادات المحفوظة "على السيرفر" في الاختبار.
+  PrivacySettings privacy = PrivacySettings.defaults;
+
+  /// النبذة والصور: زي profile_photos.
+  final privacyContacts = <AppUser>[];
+  String? savedDisplayName;
+  final Map<String, String?> abouts = <String, String?>{};
+
+  @override
+  Future<PrivacySettings> loadPrivacySettings() async {
+    calls.add('loadPrivacySettings');
+    return privacy;
+  }
+
+  @override
+  Future<void> savePrivacySettings(PrivacySettings settings, {Set<String>? only}) async {
+    calls.add('savePrivacySettings');
+    final values = settings.toMap();
+    if (only != null) values.removeWhere((key, _) => !only.contains(key));
+    privacy = PrivacySettings.fromMap({...privacy.toMap(), ...values});
+  }
+
+  @override
+  Future<void> setMyAbout(String? about) async {
+    calls.add('setMyAbout:${about ?? ''}');
+    abouts[me.id] = (about == null || about.trim().isEmpty) ? null : about.trim();
+  }
+
+  @override
+  Future<ProfileCard?> profileCard(String uid) async {
+    calls.add('profileCard:$uid');
+    return ProfileCard(
+      id: uid,
+      username: uid == me.id ? me.username : 'friend',
+      displayName: uid == me.id ? (savedDisplayName ?? me.displayName) : 'صاحب',
+      about: abouts[uid],
+    );
+  }
+
+  @override
+  Future<List<AppUser>> loadPrivacyContacts() async => List.of(privacyContacts);
+
+  @override
+  Future<void> addPrivacyContact(String username) async {
+    calls.add('addPrivacyContact:$username');
+    privacyContacts.add(AppUser(id: username, username: username, displayName: 'سارة'));
+  }
+
+  @override
+  Future<void> removePrivacyContact(String uid) async {
+    calls.add('removePrivacyContact:$uid');
+    privacyContacts.removeWhere((contact) => contact.id == uid);
+  }
+
+  @override
+  Future<bool> isMember(String chatId) async => true;
+
+  @override
+  Future<bool> isUsernameFree(String username) async => true;
+
+  /// آخر تغيير لاسم المستخدم في الاختبار. `null` = يقدر يغيّره دلوقتي.
+  DateTime? usernameChangedAtValue;
+
+  @override
+  Future<DateTime?> usernameChangedAt() async {
+    calls.add('usernameChangedAt');
+    return usernameChangedAtValue;
+  }
+
+  @override
+  Future<void> changeUsername(String username) async {
+    calls.add('changeUsername:$username');
+  }
+
+  @override
+  Future<void> claimUsername({required String username, required String displayName}) async {
+    calls.add('claimUsername:$username');
+  }
+
+  @override
+  Future<bool> redeemInvite(String code) async {
+    calls.add('redeemInvite:$code');
+    return true;
+  }
+
+  @override
+  Future<String> createInvite({int maxUses = 1, int expiresInDays = 14}) async {
+    calls.add('createInvite');
+    return 'ABCD2345';
+  }
+
+  @override
+  Future<void> setMyPhoneHash(String hash) async {
+    calls.add('setMyPhoneHash');
+    phoneLinked = true;
+  }
+
+  @override
+  Future<void> clearMyPhoneHash() async {
+    calls.add('clearMyPhoneHash');
+    phoneLinked = false;
+  }
+
+  @override
+  Future<bool> myPhoneLinked() async {
+    calls.add('myPhoneLinked');
+    return phoneLinked;
+  }
+
+  @override
+  Future<List<ContactMatch>> matchContacts(List<String> hashes) async {
+    calls.add('matchContacts');
+    return const <ContactMatch>[];
+  }
+
+  @override
+  Future<void> saveDeviceToken({
+    required String userId,
+    required String token,
+    bool supportsInlineReply = false,
+    String? deviceId,
+  }) async {}
+
+  @override
+  Future<void> unregisterDeviceToken({required String token}) async {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// محادثة مباشرة جاهزة للاختبار.
+ChatSummary directChat({
+  String id = 'chat-1',
+  int disappearingSeconds = 0,
+  DateTime? lastMessageAt,
+}) =>
+    ChatSummary(
+      id: id,
+      type: ChatType.direct,
+      title: '',
+      myRole: ChatRole.owner,
+      seq: 3,
+      disappearingSeconds: disappearingSeconds,
+      members: const [
+        ChatMemberInfo(userId: 'me', role: ChatRole.owner, username: 'abdullah', displayName: 'عبدالله'),
+        ChatMemberInfo(userId: 'friend', role: ChatRole.member, username: 'sara', displayName: 'سارة'),
+      ],
+      lastMessageText: 'آخر رسالة',
+      // وقت ثابت لما الاختبار يحدده: اللقطات المرجعية بتقارن البكسلات،
+      // ووقت «الآن» كان بيتغيّر كل دقيقة فاللقطة بتفشل دايمًا.
+      lastMessageAt: lastMessageAt ?? DateTime.now(),
+    );
+
+/// مجموعة جاهزة للاختبار.
+ChatSummary groupChat({String id = 'group-1'}) => ChatSummary(
+      id: id,
+      type: ChatType.group,
+      title: 'الشلة',
+      myRole: ChatRole.owner,
+      seq: 2,
+      members: const [
+        ChatMemberInfo(userId: 'me', role: ChatRole.owner, username: 'abdullah', displayName: 'عبدالله'),
+        ChatMemberInfo(userId: 'friend', role: ChatRole.member, username: 'sara', displayName: 'سارة'),
+      ],
+      lastMessageText: 'أهلاً',
+      lastMessageAt: DateTime.now(),
+    );
+
+/// محادثة «الرسائل المحفوظة» (جروب بعضو واحد: أنا) — موجودة أصلاً عند
+/// مستخدم عادي، فالشاشة ما بتحاولش تنشئها من جديد.
+ChatSummary savedChatSummary({String id = 'saved-1'}) => ChatSummary(
+      id: id,
+      type: ChatType.group,
+      title: SavedChat.title,
+      myRole: ChatRole.owner,
+      seq: 1,
+      members: const [
+        ChatMemberInfo(userId: 'me', role: ChatRole.owner, username: 'abdullah', displayName: 'عبدالله'),
+      ],
+      lastMessageText: '',
+      lastMessageAt: DateTime.now(),
+    );
+
+ChatMessage message({
+  required String id,
+  required String chatId,
+  required int seq,
+  String senderId = 'friend',
+  String content = 'رسالة',
+  String type = 'text',
+  DateTime? expiresAt,
+}) =>
+    ChatMessage(
+      id: id,
+      chatId: chatId,
+      seq: seq,
+      senderId: senderId,
+      content: content,
+      type: type,
+      createdAt: DateTime(2026, 12, 20, 10, 30),
+      expiresAt: expiresAt,
+    );

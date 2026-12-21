@@ -1,0 +1,7169 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import '../../design/app_motion.dart';
+import '../../design/numerals.dart';
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import '../../config/oauth.dart';
+import '../../data/app_settings.dart';
+import '../../data/app_lock_service.dart';
+import '../../data/app_route_observer.dart';
+import '../../data/auth_service.dart';
+import '../../data/avatar_service.dart';
+import '../../data/avatar_store.dart';
+import '../calls/call_button.dart';
+import '../calls/call_history_screen.dart';
+import '../../data/builtin_stickers.dart';
+import '../../data/chat_repository.dart';
+import '../../data/chat_wallpaper_store.dart';
+import '../../data/delivery_marker.dart';
+import '../../data/draft_store.dart';
+import '../../data/media_cache.dart';
+import '../../data/models/chat_wallpaper.dart';
+import '../../data/media_service.dart';
+import 'media_send_sheet.dart';
+import 'media_size_note.dart';
+import 'media_io_stub.dart'
+    if (dart.library.html) 'media_io_web.dart'
+    if (dart.library.io) 'media_io_android.dart' as media_io;
+import '../../data/media_storage.dart';
+import '../../data/message_delivery.dart';
+import '../../data/presence_status.dart';
+import '../../data/typing_service.dart';
+import '../../data/user_realtime.dart';
+import '../../data/offline_error.dart';
+import '../../data/outbox.dart';
+import '../../data/network_status.dart';
+import '../../data/send_rate_limit.dart';
+import '../../data/saved_chat.dart';
+import '../../data/outbox_flusher.dart';
+import '../../data/perf_log.dart';
+import '../../data/sticker_store.dart';
+import '../../data/sync_limits.dart';
+import '../../data/video_media.dart';
+import '../../data/video_meta.dart';
+import '../../data/web_file_intake_stub.dart'
+    if (dart.library.html) '../../data/web_file_intake.dart' as web_intake;
+import '../../data/web_link_parse.dart';
+import '../../data/video_probe.dart';
+import '../../data/video_service.dart';
+import '../../data/voice_service.dart';
+import '../../data/wall_clock.dart';
+import '../../data/notification_service.dart';
+import '../../data/permission_service.dart';
+import '../../data/local_message_store.dart';
+import '../../data/models/app_user.dart';
+import '../../data/models/chat_summary.dart';
+import '../../data/models/message.dart';
+import '../../data/models/reply_snapshot.dart';
+import '../../theme/app_theme.dart';
+import '../../theme/chat_colors.dart';
+import '../../theme/design_tokens.dart';
+import '../permissions/permission_prompt.dart';
+import 'cached_media_image.dart';
+import 'chat_snack.dart';
+import 'media_preview_screen.dart';
+import 'forward_picker.dart';
+import 'media_viewer.dart';
+import 'chat_wallpaper_layer.dart';
+import 'chat_wallpaper_sheet.dart';
+import 'sticker_picker_sheet.dart';
+import 'video_bubble.dart';
+import 'voice_waveform.dart';
+import '../../widgets/design/app_header.dart';
+import '../../widgets/design/bubble_enter.dart';
+import '../../widgets/design/collapse_away.dart';
+import '../../widgets/design/collapsible_bar.dart';
+import '../../widgets/design/pulse_dot.dart';
+import '../../widgets/design/offline_strip.dart';
+import '../../widgets/design/swipe_to_reply.dart';
+import '../common/user_avatar.dart';
+import '../profile/avatar_crop_screen.dart';
+import 'search_messages_sheet.dart';
+import 'group_info_screen.dart';
+import 'link_preview_card.dart';
+
+/// شاشة محادثة واحدة.
+///
+/// العرض هنا مكتوب عندنا (مش مكتبة جاهزة) عشان الشكل يبقى بتاعنا بالكامل،
+/// ويبقى RTL مظبوط من غير مفاجآت. البيانات كلها من الريبو.
+class ChatScreen extends StatefulWidget {
+  const ChatScreen({
+    super.key,
+    required this.repository,
+    required this.me,
+    required this.chat,
+    this.initialMessageId,
+    this.enterSends = kIsWeb,
+    this.initialText,
+    this.initialShare,
+    this.initialShares,
+  });
+
+  final ChatRepository repository;
+  final AppUser me;
+  final ChatSummary chat;
+
+  /// رسالة معيّنة نفتح الشات عليها (نتيجة بحث أو إشعار قديم).
+  final String? initialMessageId;
+
+  /// Enter يبعت وShift+Enter سطر جديد. مفتوح على الويب زي واتساب ويب،
+  /// ومقفول على الموبايل لأن الكيبورد بيبعت سطر جديد بنفسه.
+  ///
+  /// معامل مش ثابت على kIsWeb عشان الاختبار يقدر يشغّل نفس المسار على
+  /// الآلة (اختبار الويب في CI مش بيشتغل أصلًا).
+  final bool enterSends;
+
+  /// نص جاي من بره التطبيق (مشاركة من تطبيق تاني، أو لينك): بيتحط في مربع
+  /// الكتابة والمستخدم بيراجعه ويبعته بنفسه.
+  final String? initialText;
+
+  /// ملف جاي من «شارك مع رسايل»: بيفتح شاشة المعاينة والتعليق زي ما لو
+  /// المستخدم اختاره من الجهاز.
+  final PickedMedia? initialShare;
+
+  /// أكتر من ملف في مشاركة واحدة (اختيار كذا صورة من الجاليري).
+  final List<PickedMedia>? initialShares;
+
+  @override
+  State<ChatScreen> createState() => _ChatScreenState();
+}
+
+class _ChatScreenState extends State<ChatScreen>
+    with WidgetsBindingObserver, RouteAware {
+  final LocalMessageStore _store = LocalMessageStore();
+
+  /// الرسايل اللي جرّبنا نصلّح مسارها مرة واحدة (ما نكررش النداء).
+  final Set<String> _repairTried = <String>{};
+  final Map<int, ChatMessage> _bySeq = <int, ChatMessage>{};
+
+  /// رسايل لسه ما اتأكدتش من السيرفر — بتتعرض فوق الكل فورًا.
+  ///
+  /// الـ seq المحلي عالي عمدًا (2^40) عشان ما يتعارضش مع seq الحقيقي،
+  /// والترتيب على الشاشة بيفضل بالـ seq.
+  final List<ChatMessage> _outgoing = <ChatMessage>[];
+  int _localSeqCounter = 1 << 40;
+
+  int _localSeq() => ++_localSeqCounter;
+
+  void _markOutgoing(String clientMsgId, MessageStatus status) {
+    for (var i = 0; i < _outgoing.length; i++) {
+      if (_outgoing[i].clientMsgId == clientMsgId) {
+        _outgoing[i] = _outgoing[i].copyWith(localStatus: status);
+        return;
+      }
+    }
+  }
+
+  /// Shift+Enter اتضغط: السطر الجديد الجاي مقصود ومش إرسال.
+  bool _keepNewline = false;
+
+  final ScrollController _scroll = ScrollController();
+  final TextEditingController _input = TextEditingController();
+
+  /// الويب: لصق صورة أو سحب ملف على المحادثة.
+  StreamSubscription<PickedMedia>? _webFiles;
+
+  StreamSubscription<List<ChatMessage>>? _sub;
+  Timer? _catchUpTimer;
+
+  /// إعداد الرسايل المختفية في المحادثة (ثواني). 0 = مقفول.
+  late int _disappearingSeconds;
+
+  /// بيتغير لما عضو تاني يغيّر الإعداد (بث على قناة المحادثة).
+  StreamSubscription<Map<String, dynamic>>? _disappearingSub;
+
+  /// مؤقت بيشيل الرسايل اللي عدّى وقتها من الشاشة في لحظتها.
+  Timer? _expiryTimer;
+
+  /// فحص صحة القناة كل 5 دقايق: السوكيت ممكن يموت من غير ما يبلّغ (نص
+  /// مفتوح)، وساعتها العميل فاكر إنه subscribed ومفيش رسايل بتوصل. في
+  /// الحالة السليمة الفحص ده مبيعملش أي نداء شبكة.
+  Timer? _healthTimer;
+  Timer? _readTimer;
+  bool _loadingOlder = false;
+
+  /// أول لحظة في الشاشة: القايمة فاضية لحد ما الرسايل توصل، فبنعرض تحميل
+  /// مش «مفيش رسايل لسه». من غيره المستخدم بيشوف رسالة فراغ كاذبة ٢-٥ ثواني.
+  bool _settled = false;
+  bool _hasMore = true;
+
+  /// آخر revision محفوظ للمحادثة — بيتقرأ من الكاش وبيتبعت للمزامنة.
+  int _cachedRevision = 0;
+
+  /// حارس تفريغ الطابور: التفريغ بيتنادى من أكتر من مكان (فتح، رجوع
+  /// للتطبيق، بعد الإرسال) وكان ممكن يشتغل مرتين على نفس العناصر.
+  bool _flushing = false;
+  String? _error;
+
+  /// الرسالة المردود عليها دلوقتي (لو فيه رد مفتوح).
+  ChatMessage? _replyingTo;
+
+  /// مفاتيح الفقاعات — بنستخدمها عشان نقفز للرسالة الأصلية.
+  final Map<String, GlobalKey> _bubbleKeys = <String, GlobalKey>{};
+
+  /// الرسالة اللي رحنا لها دلوقتي — بتتلوّن لحظة عشان المستخدم يشوفها.
+  String? _highlightedMessageId;
+
+  /// أول رسالة ما اتقرتش وأنا بفتح الشات — الفاصل بين المقروء والجديد.
+  /// بيتحدد مرة واحدة عند الفتح ويثبت، عشان ما يتحركش تحت إيد المستخدم
+  /// وهو بيقرأ.
+  int? _firstUnreadSeq;
+
+  /// رسايل وصلت وأنا مش في آخر القايمة — العدد اللي على زرار النزول.
+  int _missedWhileAway = 0;
+
+  /// أعلى seq شفناه — للعدّاد بس.
+  int _maxSeenSeq = 0;
+
+  /// هل أنا حاظر الطرف التاني في محادثة فردية.
+  bool _otherBlocked = false;
+
+  /// اللي أنا حاظرهم — بنستخدمه عشان ما نعرضش "بيكتب" من حد حاظره.
+  final Set<String> _blockedIds = <String>{};
+
+  /// الرسايل المثبتة في المحادثة (الأحدث تثبيتًا الأول).
+  List<ChatMessage> _pinned = <ChatMessage>[];
+
+  final StickerStore _stickers = StickerStore();
+
+  /// وضع التحديد: ids الرسايل المختارة. الضغط المطول بيدخل عليه،
+  /// والدوس بيضيف/يشيل، والشريط العلوي بيبقى العدد والأفعال.
+  final Set<String> _selection = <String>{};
+
+  /// الرسايل الطويلة اللي المستخدم فتحها بـ"اقرأ المزيد".
+  final Set<String> _expandedMessages = <String>{};
+
+  /// مسودة الرسالة: بتتحفظ أثناء الكتابة وبتترجع لما الشات يتفتح تاني.
+  final DraftStore _drafts = DraftStore();
+  Timer? _draftTimer;
+  String _lastSavedDraft = '';
+
+  /// حفظ الكاش على القرص مجمّع.
+  ///
+  /// قبل كده كل دفعة رسايل كانت بتكتب لحد 300 رسالة في SharedPreferences،
+  /// والبلجن بيعيد كتابة ملف الإعدادات كله كل مرة. في محادثة نشطة ده كان
+  /// كتابة كاملة مع كل رسالة واصلة.
+  Timer? _cacheSaveTimer;
+  static const Duration _cacheSaveDebounce = Duration(seconds: 2); // design-lint: ok (مؤقت أو مهلة، مش حركة)
+
+  /// لينكات موقّعة للمرفقات — المفتاح هو id الرسالة مش المسار.
+  ///
+  /// اللينك الموقّع بيموت بعد ساعة. لو خزّناه بالمفتاح الغلط، الصورة
+  /// بتفضل "مكسورة" لحد ما الشات يتقفل ويتفتح. فبنخزّن وقت الانتهاء
+  /// مع اللينك، وبنجدده قبل ما يموت.
+  final Map<String, _SignedMedia> _signedUrls = <String, _SignedMedia>{};
+
+  bool _sendingMedia = false;
+
+  /// تقدّم رفع المرفق الحالي (0..1) — null يعني مفيش رفع شغال.
+  ///
+  /// قبل كده كان سبينر بس: المستخدم ما كانش عارف الملف بيتحرّك ولا واقف،
+  /// وما كانش قادر يجرّب تاني من غير ما يختار الملف من الأول. النسبة دي
+  /// حقيقية: بايتات اتبعتت ÷ حجم الملف.
+  double? _uploadProgress;
+
+  /// اسم اللي بيترفع: «الصورة» / «الفيديو» / «الملف» / «الرسالة الصوتية».
+  String _uploadLabel = '';
+
+  /// آخر خطأ رفع — بيظهر معاه زرار «إعادة المحاولة».
+  String? _uploadError;
+
+  /// إعادة المحاولة: بتعيد نفس الرفع بنفس الملف ونفس التعليق.
+  Future<void> Function()? _uploadRetry;
+
+  /// سقفا العلامات: آخر رسالة وصلت جهاز الطرف التاني (✓✓ رمادي)، وآخر
+  /// رسالة قرأها (✓✓ أزرق). الاتنين بيتحركوا للأمام بس — أي إشارة متأخرة
+  /// أو ناقصة ما ترجّعش العلامة لورا.
+  ReceiptCeilings _ceilings = const ReceiptCeilings();
+  /// آخر رقم وصل جهاز الطرف التاني (فردي) أو أضعف عضو (جروب).
+  int get _deliveredCeiling => _ceilings.delivered;
+  /// آخر رقم اتقرأ (فردي: الطرف التاني، جروب: أضعف عضو).
+  int get _readCeiling => _ceilings.read;
+  Timer? _tickTimer;
+
+  /// مؤشر الكتابة: آخر إشارة وصلت من كل عضو + تنضيف القديم.
+  late final TypingService _typing =
+      TypingService(repository: widget.repository, myUserId: widget.me.id);
+  final Map<String, DateTime> _typers = <String, DateTime>{};
+  StreamSubscription<TypingEvent>? _typingSub;
+  StreamSubscription<int>? _receiptSub;
+  StreamSubscription<String>? _pinSub;
+  StreamSubscription<int>? _deliverySub;
+  StreamSubscription<Map<String, dynamic>>? _userReceiptSub;
+  Timer? _typingSweep;
+  DateTime _lastTypingSent = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// آخر ظهور للطرف التاني في المحادثة الفردية (profiles.last_seen_at).
+  /// في الجروب مش بنسأل: العنوان بيقول عدد الأعضاء.
+  DateTime? _otherLastSeen;
+  Timer? _presenceTimer;
+
+  /// في الجروب: لما عضو يقرأ بنسأل السيرفر عن أقل رقم على طول، بدل ما
+  /// نستنى الدورة الجاية (20 ثانية).
+  Timer? _receiptRefresh;
+
+  /// إشارة الكتابة بتتبعت كل 3 ثواني بالكتير، ومبتختفيش قبل 4 ثواني،
+  /// عشان ما نغرقش القناة بإشارة مع كل حرف.
+  static const Duration _typingThrottle = Duration(seconds: 3); // design-lint: ok (مؤقت أو مهلة، مش حركة)
+  static const Duration _typingLifetime = Duration(seconds: 6); // design-lint: ok (مؤقت أو مهلة، مش حركة)
+
+  /// تسجيل رسالة صوتية: الحالة والمؤقت اللي بيعرض الثواني.
+  bool _recording = false;
+
+  /// التسجيل مش مدعوم على المنصة دي (متصفح من غير MediaRecorder مثلًا).
+  /// الزرار بيفضل ظاهر بس بيشرح السبب بدل ما يبان ميّت.
+  bool _voiceUnsupported = false;
+
+  /// لقياس ارتفاع الكومبوزر عشان الرسائل تظهر فوقه مش فوقه.
+  final GlobalKey _composerKey = GlobalKey();
+
+  /// الزر العائم بيظهر بس لما تبعد عن آخر الشات مسافة كفاية.
+  ///
+  /// قبل كده كان بيظهر بمجرد ما pixels تعدّي 40، وفي الحالة دي آخر رسالة
+  /// بتكون لسه ظاهرة تحته (لقطة 320: الـFAB غطّى M198). البادنج السفلي
+  /// بيحمي آخر الشات بس لما تكون على أقصى سكرول، مش وأنت قريب منه.
+  /// ارتفاع شريط الرسالة المثبتة (المواصفة: pinnedBarMinHeight 48).
+  static const double _pinnedBarMinHeight = 48;
+
+  /// سقف عرض الفقاعة على الشاشات العريضة (المواصفة: 520).
+  static const double _bubbleMaxWidthWide = 520;
+
+  static const double _fabHideWithin = 240;
+
+  /// المسافة اللي بنقصّر بيها القايمة من تحت وقت ما زر «النزول لآخر
+  /// المحادثة» ظاهر.
+  ///
+  /// الزر عائم فوق القايمة، فأي رسالة تحتيه بتتغطى — وده بيحصل في أي
+  /// مكان في القايمة مش عند آخرها بس. الرقم ده بيخلي القايمة تخلص فوق
+  /// الزر بالظبط (٤٨ طوله + ٨ مسافة + هامش).
+  static const double _fabBand = 64;
+  bool _farFromBottom = false;
+
+  /// المساحة اللي بياخدها زر «النزول لآخر المحادثة» من تحت القايمة:
+  /// 72 (بُعده عن القاع) + 40 (FloatingActionButton.small) + 8 فاصل.
+  static const double _fabSpace = 128;
+  int _recSeconds = 0;
+  Timer? _recTimer;
+  bool _sendingVoice = false;
+
+  /// كتم/تثبيت المحادثة دي.
+  ChatFlags _flags = const ChatFlags();
+
+  /// خلفية المحادثة (اختيار شخصي) — بتتحمّل محليًا أول حاجة.
+  late final ChatWallpaperStore _wallpapers =
+      ChatWallpaperStore(repository: widget.repository);
+  ChatWallpaper _wallpaper = const ChatWallpaper.inherit();
+
+  /// اسم المجموعة بعد التعديل — عشان العنوان يتغير من غير ما نرجع للقائمة.
+  String? _titleOverride;
+
+  /// مسار صورة المجموعة بعد التعديل، أو null لو مفيش.
+  String? _photoOverride;
+
+  /// الرسايل المحفوظة (ids) — بنحمّلها مرة وبنحدّثها محليًا.
+  Set<String> _starred = <String>{};
+
+  /// ردود الفعل: message_id → (إمبوجي → عدد + إمبوجي بتاعي).
+  Map<String, ReactionSummary> _reactions = <String, ReactionSummary>{};
+
+  /// الرسايل اللي سألنا عن ردود فعلها خلاص — عشان ما نكرّرش نفس
+  /// الاستعلام مع كل رسالة جديدة بتوصل.
+  final Set<String> _reactionsLoaded = <String>{};
+  StreamSubscription<String>? _reactionSub;
+  Timer? _reactionRefresh;
+
+  /// إشارات التثبيت من الطرف التاني (نفس قناة المحادثة).
+  Timer? _pinRefresh;
+
+  /// الإمبوجيهات المتاحة للرد السريع.
+  static const List<String> _reactionEmojis = <String>[
+    '❤️',
+    '👍',
+    '😂',
+    '😮',
+    '😢',
+    '🙏'
+  ];
+  bool _photoChanged = false;
+
+  /// رسايل المحادثة دي المستنية النت.
+  int _outboxCount = 0;
+
+  /// رسايل السيرفر رفضها نهائيًا: بتظهر في شريط فوق مربع الكتابة بزر
+  /// "حاول تاني" بدل ما تفضل تعيد بصمت.
+  int _outboxFailed = 0;
+
+  /// آخر حالة شبكة معروفة من المتصفح (navigator.onLine).
+  bool _online = true;
+
+  /// مؤقت بيحاول يفرّغ الطابور كل 10 ثواني — بيشتغل بس لما يكون فيه
+  /// رسايل مستنية، عشان ما يفضلش يصحي الجهاز على الفاضي.
+  Timer? _outboxRetry;
+  StreamSubscription<bool>? _networkSub;
+
+  /// رجوع الاشتراك الحيّ (قناة المستخدم) بعد انقطاع.
+  ///
+  /// على الموبايل `NetworkStatus` بيقول true على طول، فده الإشارة الوحيدة
+  /// اللي بتقول إن الشبكة رجعت فعلًا. من غيرها الرسالة المستنية كانت
+  /// بتستنى الباك أوف (لحد ١٠ دقايق) بعد رجوع الشبكة.
+  StreamSubscription<String>? _reconnectSub;
+  String? _playingVoiceUrl;
+
+  /// شغل الفيديو الجاري (ضغط) — التسمية والنسبة اللي بتتعرض فوق الكومبوزر.
+  String? _videoJobLabel;
+  double? _videoJobProgress;
+
+  /// هل احنا في آخر المحادثة؟ (القائمة معكوسة: 0 = الأحدث)
+  bool _atBottom = true;
+
+  /// أقصى عدد رسائل بنحتفظ بيها في الذاكرة للشات المفتوح.
+  static const int _maxHeld = kMaxHeldMessages;
+
+  @override
+  void initState() {
+    super.initState();
+    // سرعة الفويس المحفوظة للمستخدم ده (تتفعّل أول ما يشغّل أي رسالة صوتية).
+    unawaited(VoiceService.instance.bindUser(widget.me.id));
+    WidgetsBinding.instance.addObserver(this);
+    _scroll.addListener(_onScroll);
+    // المحادثة المفتوحة مش بنبعت إشعارات عنها
+    NotificationService.instance.setActiveChat(widget.chat.id);
+    if (widget.chat.unreadCount > 0 && widget.chat.myLastReadSeq > 0) {
+      _firstUnreadSeq = widget.chat.myLastReadSeq + 1;
+    }
+    final incoming = widget.initialText?.trim();
+    if (incoming != null && incoming.isNotEmpty) {
+      // نص جاي من بره: بيفضل في المربع للمراجعة، والمسودة القديمة ما تمسحوش.
+      _input.text = incoming;
+      _input.selection = TextSelection.collapsed(offset: incoming.length);
+    } else {
+      unawaited(_restoreDraft());
+    }
+    final incomingShares = <PickedMedia>[
+      if (widget.initialShare != null) widget.initialShare!,
+      ...?widget.initialShares,
+    ];
+    if (incomingShares.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_stageIncomingShares(incomingShares));
+      });
+    }
+    if (kIsWeb) {
+      // لصق صورة (Ctrl+V) أو سحب ملف على المحادثة: نفس مسار الملف الجاي
+      // من «شارك مع رسايل» — معاينة، تعليق، وبعدها إرسال.
+      final intake = web_intake.WebFileIntake.instance;
+      _webFiles = intake.files.listen(
+        (PickedMedia media) => unawaited(_stageIncomingShare(media)),
+      );
+      intake.start();
+    }
+    unawaited(_loadBlocked());
+    unawaited(_loadPinned());
+    _boot();
+    // الرسايل المختفية: الإعداد الحالي + متابعة تغيّره من أي عضو، ومؤقت
+    // بيطابق اللي على الشاشة مع الوقت الحقيقي (مش بس وقت التحميل).
+    _disappearingSeconds = widget.chat.disappearingSeconds;
+    _expiryTimer = Timer.periodic(const Duration(seconds: 15), (_) { // design-lint: ok (تطابق مع الوقت الحقيقي)
+      _pruneExpired();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _pruneExpired());
+    _disappearingSub = widget.repository
+        .disappearingSignals(widget.chat.id)
+        .listen((signal) {
+      final seconds = signal['seconds'];
+      if (!mounted || seconds is! num) return;
+      setState(() => _disappearingSeconds = seconds.toInt());
+    });
+    unawaited(_loadFlags());
+    unawaited(_loadWallpaper());
+    unawaited(_loadStarred());
+    _reactionSub =
+        widget.repository.watchReactionChanges(widget.chat.id).listen((_) {
+      _reactionRefresh?.cancel();
+      _reactionRefresh = Timer(const Duration(milliseconds: 400), () { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+        unawaited(_loadReactions());
+      });
+    });
+    // التثبيت/الإلغاء بيوصل من الطرف التاني على نفس قناة المحادثة.
+    // بنعيد قراءة القائمة كلها (RLS بتتحقق على كل قراءة)، مع تأخير بسيط
+    // لأن الإشارة ممكن توصل قبل ما الصف يظهر في القراءة.
+    _pinSub = widget.repository.watchPinnedChanges(widget.chat.id).listen((_) {
+      _pinRefresh?.cancel();
+      _pinRefresh = Timer(const Duration(milliseconds: 300), () { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+        unawaited(_loadPinned());
+      });
+    });
+    unawaited(_flushOutbox());
+    // بعد ٩٠٠ مللي: لو لسه فاضية، ساعتها بس «مفيش رسايل لسه» بتظهر.
+    Timer(const Duration(milliseconds: 900), () {
+      if (mounted) setState(() => _settled = true);
+    });
+    // الشبكة: أول ما المتصفح يقول إن النت رجع، بنحاول نبعت فورًا بدل ما
+    // نستنى المستخدم يقفل الشات ويفتحه تاني.
+    NetworkStatus.instance.start();
+    _online = NetworkStatus.instance.isOnline;
+    _networkSub = NetworkStatus.instance.changes.listen((online) {
+      if (!mounted) return;
+      setState(() => _online = online);
+      if (online) unawaited(_flushAfterReconnect());
+    });
+    _reconnectSub = UserRealtime.instance.reconnected.listen((uid) {
+      if (!mounted || uid != widget.me.id) return;
+      unawaited(_flushAfterReconnect());
+    });
+    // علامة القراءة بتتأخر عن الرسالة (الطرف التاني بيفتح الشات بعدها)،
+    // فبنعيد السؤال كل شوية بسيط بدل ما نستنى حدث مش موجود.
+    // 60 ثانية: علامة القراءة في الفردي بتوصل لحظيًا من حدث القراءة،
+    // والسؤال ده شبكة أمان للجروب ولو الحدث ضاع.
+    _tickTimer = Timer.periodic(const Duration(seconds: 60), (_) { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+      unawaited(_refreshCeilings());
+      // شبكة أمان لعلامة القراءة: لو markRead فشل مرة (نت قطع في اللحظة
+      // الغلط) الرسايل كانت تفضل «ما اتقرتش» عند الطرف التاني لحد ما
+      // تجيله رسالة جديدة. بنعيد المحاولة طول ما إحنا تحت في آخر الشات.
+      if (_atBottom) _scheduleRead();
+    });
+    _typingSub = _typing.watch(widget.chat.id).listen((event) {
+      if (!mounted) return;
+      setState(() => _typers[event.userId] = event.at);
+    });
+    _receiptSub = _typing.receipts.listen((seq) {
+      // في الجروب الإشارة دي بتيجي من عضو واحد، والقاعدة إن العلامة
+      // بتتحول بس لما أقل رقم بين الباقيين يعدّي الرسالة — فبنطلب من
+      // السيرفر يحسب الأقل على طول (سؤال واحد صغير) بدل ما نستنى الدورة.
+      if (widget.chat.isGroup) {
+        _receiptRefresh?.cancel();
+        _receiptRefresh = Timer(const Duration(seconds: 1), () { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+          unawaited(_refreshCeilings());
+        });
+        return;
+      }
+      // قرأ ⟹ استلم: السقفين بيتحركوا مع بعض.
+      _applyCeilings(read: seq, delivered: seq);
+    });
+    // إشارة التسليم من جهاز الطرف التاني (أو عضو في الجروب).
+    _deliverySub = _typing.deliveries.listen((seq) {
+      _applyCeilings(delivered: seq);
+    });
+    // نفس الإشارة بتيجي كمان على قناة المستخدم، ودي مضمونة إنها شغالة
+    // والشاشة مفتوحة — عشان العلامة تتحرك في اللحظة بدل ما تستنى الدورة.
+    _userReceiptSub = UserRealtime.instance.receipts.listen((signal) {
+      if (signal['chat_id'] != widget.chat.id) return;
+      final uid = signal['user_id'];
+      if (uid is String && uid == widget.me.id) return;
+      final delivered = (signal['last_delivered_seq'] as num?)?.toInt() ?? 0;
+      final read = (signal['last_read_seq'] as num?)?.toInt() ?? 0;
+      if (widget.chat.isGroup) {
+        if (delivered > 0 || read > 0) unawaited(_refreshCeilings());
+        return;
+      }
+      _applyCeilings(
+        delivered: delivered > 0 ? delivered : null,
+        read: read > 0 ? read : null,
+      );
+    });
+    // آخر ظهور مش بيوصل كحدث، فبنعيد السؤال كل 30 ثانية طول ما الشات
+    // مفتوح. سؤال عمود واحد من صف واحد — أرخص من قناة حضور.
+    if (!widget.chat.isGroup) {
+      unawaited(_refreshPresence());
+      _presenceTimer = Timer.periodic(const Duration(seconds: 30), (_) { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+        unawaited(_refreshPresence());
+      });
+    }
+    _typingSweep = Timer.periodic(const Duration(seconds: 2), (_) { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+      if (_typers.isEmpty || !mounted) return;
+      final cutoff = DateTime.now().subtract(_typingLifetime);
+      final stale = _typers.entries
+          .where((e) => e.value.isBefore(cutoff))
+          .map((e) => e.key)
+          .toList();
+      if (stale.isEmpty) return;
+      setState(() {
+        for (final uid in stale) {
+          _typers.remove(uid);
+        }
+      });
+    });
+  }
+
+  /// الحفظ بيتم بعد ثانيتين من آخر تغيير، أو فورًا لما الشات يتقفل
+  /// أو التطبيق يروح للخلفية.
+  void _scheduleCacheSave() {
+    _cacheSaveTimer?.cancel();
+    _cacheSaveTimer = Timer(_cacheSaveDebounce, () {
+      _cacheSaveTimer = null;
+      unawaited(_store.save(widget.chat.id, _visible()));
+    });
+  }
+
+  Future<void> _flushCacheSave() async {
+    final timer = _cacheSaveTimer;
+    if (timer == null) return;
+    timer.cancel();
+    _cacheSaveTimer = null;
+    await _store.save(widget.chat.id, _visible());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // بنتابع التنقل: لما شاشة تفتح فوق المحادثة أو تقفل، بنقول لخدمة
+    // الإشعارات مين قدام المستخدم دلوقتي. من غير كده كانت بتسكت عن شات
+    // مش مفتوح، وتنبّه عن شات مفتوح (بعد ما ترجع من شات فتحته من إشعار).
+    final route = ModalRoute.of(context);
+    if (route is PageRoute) appRouteObserver.subscribe(this, route);
+  }
+
+  /// شاشة فوق المحادثة اتقفلت: المحادثة دي رجعت قدام المستخدم.
+  @override
+  void didPopNext() {
+    NotificationService.instance.setActiveChat(widget.chat.id);
+  }
+
+  /// شاشة تانية فتحت فوق المحادثة: المستخدم مش شايفها دلوقتي.
+  @override
+  void didPushNext() {
+    NotificationService.instance.setActiveChat(null);
+  }
+
+  @override
+  void dispose() {
+    PerfLog.channels('chat_closed');
+    // الخروج من المحادثة = قراءة فورية: من غير كده العلامة بتستنى الدورة
+    // الجاية والطرف التاني بيشوف ✓ رمادي دقايق بعد ما الرسالة اتقرأت.
+    unawaited(_flushRead());
+    _draftTimer?.cancel();
+    unawaited(_flushCacheSave());
+    // بنحفظ المسودة فورًا عند الخروج بدل ما نستنى المؤقت.
+    final draft = _input.text;
+    if (draft.trim() != _lastSavedDraft.trim()) {
+      unawaited(_drafts.save(widget.chat.id, draft));
+    }
+    appRouteObserver.unsubscribe(this);
+    NotificationService.instance.releaseActiveChat(widget.chat.id);
+    WidgetsBinding.instance.removeObserver(this);
+    _catchUpTimer?.cancel();
+    _readTimer?.cancel();
+    _outboxRetry?.cancel();
+    unawaited(_networkSub?.cancel());
+    unawaited(_webFiles?.cancel());
+    unawaited(_reconnectSub?.cancel());
+    _tickTimer?.cancel();
+    _typingSweep?.cancel();
+    _expiryTimer?.cancel();
+    unawaited(_disappearingSub?.cancel());
+    _healthTimer?.cancel();
+    _presenceTimer?.cancel();
+    _receiptRefresh?.cancel();
+    _recTimer?.cancel();
+    unawaited(VoiceService.instance.cancel());
+    // قفل الشات = مشغل الفيديو يقف ويتشال من الذاكرة.
+    VideoPlayback.instance.stopAll();
+    unawaited(_typingSub?.cancel());
+    unawaited(_receiptSub?.cancel());
+    unawaited(_pinSub?.cancel());
+    _pinRefresh?.cancel();
+    unawaited(_deliverySub?.cancel());
+    unawaited(_userReceiptSub?.cancel());
+    unawaited(_reactionSub?.cancel());
+    _reactionRefresh?.cancel();
+    unawaited(_typing.dispose());
+    _sub?.cancel();
+    _scroll.dispose();
+    _input.dispose();
+    super.dispose();
+  }
+
+  // قناة الـ realtime بتتقفل واحنا في الخلفية، وبتتفتح تاني لما نرجع
+  // (وبتجيب أي رسايل فاتت مع الفتح).
+  /// رجوع للتطبيق: بنسحب أي رسالة بعد آخر seq عندنا. FCM مش مصدر
+  /// وحيد — إشعار ممكن يضيع أو يتأخر، والرسالة نفسها لازم توصل.
+  Future<void> _syncAfterResume() async {
+    try {
+      final newer = await widget.repository.loadNewer(
+        chatId: widget.chat.id,
+        afterSeq: _latestSeq,
+        limit: 100,
+      );
+      if (!mounted || newer.isEmpty) return;
+      setState(() {
+        for (final m in newer) {
+          _bySeq[m.seq] = m;
+        }
+      });
+      unawaited(DeliveryMarker.instance.markNow(widget.chat.id, _latestSeq));
+    } catch (_) {
+      // مش حرج: الإشارة الحية أو الفتح الجاي هيجيبها
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _listen();
+      unawaited(_refreshPresence());
+      unawaited(_flushOutbox());
+      // مش بنعتمد على FCM لوحده: بنسحب أي رسالة بعد آخر seq عندنا.
+      unawaited(_syncAfterResume());
+      // العلامات: اللي حصل واحنا بره (الطرف التاني قرأ أو جهازه استلم)
+      // مش بيتبعت لنا كإشارة وإحنا مقفولين، فبنسأل عن السقفين عند الرجوع.
+      unawaited(_refreshCeilings());
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      unawaited(_flushRead());
+      unawaited(_flushCacheSave());
+      _stopListening();
+      // الفيديو مش بيتشغل واحنا في الخلفية: الصوت بيكمل والجهاز مش شايف
+      // حاجة، والمستخدم فاكر إن الفيديو وقف.
+      VideoPlayback.instance.stopAll();
+    }
+  }
+
+  void _onScroll() {
+    if (!_scroll.hasClients) return;
+    final atBottom = _scroll.position.pixels <= 40;
+    final far = _scroll.position.pixels > _fabHideWithin;
+    if ((atBottom != _atBottom || far != _farFromBottom) && mounted) {
+      setState(() {
+        _atBottom = atBottom;
+        _farFromBottom = far;
+        if (atBottom) {
+          _missedWhileAway = 0;
+          // رجع لتحت = مفيش رسالة قديمة معروضة، فالتقليم يقدر يشتغل
+          // تاني (وهو كان مستني ده وهو طالع فوق).
+          _trimHeld();
+        }
+      });
+      // نزل لتحت = شاف الرسايل = تتسجل مقروءة.
+      if (atBottom) _scheduleRead();
+    }
+    // القائمة معكوسة: آخر الشاشة = أقدم الرسايل
+    final position = _scroll.position;
+    if (position.pixels >= position.maxScrollExtent - 200) {
+      _loadOlder();
+    }
+  }
+
+  Future<void> _boot() async {
+    final bootStarted = DateTime.now();
+    unawaited(_refreshCeilings());
+    // 1) الكاش المحلي الأول عشان الشاشة تفتح فورًا
+    _cachedRevision = await _store.loadRevision(widget.chat.id);
+    final cached = await _store.load(widget.chat.id);
+    if (!mounted) return;
+    if (cached.isNotEmpty) {
+      setState(() {
+        for (final m in cached) {
+          _bySeq[m.seq] = m;
+        }
+        // أول دفعة رسايل بتدخل بتدرّج 40ms لكل فقاعة (بحد أقصى 120ms)
+        // عشان الشاشة تحس إنها بتترتب، مش إنها ظهرت كلها مرة واحدة.
+        final newest = cached.toList()
+          ..sort((a, b) => b.seq.compareTo(a.seq));
+        final motion = context.motion;
+        for (var i = 0; i < newest.length && i < _staggerCount; i++) {
+          final step = motion.staggerStep * i;
+          _fresh[newest[i].id] = step > motion.fast ? motion.fast : step;
+        }
+      });
+      _repairMissingMedia(cached);
+    }
+
+    // مفيش _catchUp هنا: watchMessages بقى بياخد afterSeq من الكاش
+    // وبيكمّل من آخر رسالة عنده، فمفيش فجوة أصلًا.
+    _listen();
+    // اللي ظاهر على الشاشة بيتسجل مقروء أول ما يترسم — مش لما توصل
+    // رسالة جديدة بس. من غير كده شات فيه رسايل غير مقروءة كان بيفضل
+    // غير مقروء لحد ما الطرف التاني يبعت تاني.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_atBottom) return;
+      _scheduleRead();
+    });
+    unawaited(_loadReactions());
+    PerfLog.channels('chat_open');
+    unawaited(PerfLog.record(
+      'chat_open',
+      DateTime.now().difference(bootStarted).inMilliseconds,
+    ));
+    final target = widget.initialMessageId;
+    if (target != null) unawaited(_jumpToSeq(messageId: target));
+  }
+
+  /// رسالة ميديا وصلت من غير مسار (كاش قديم أو بث ناقص) والصف في
+  /// الداتابيز سليم: بنقرا الصف مرة واحدة ونحدّث القايمة.
+  ///
+  /// من غير كده كل فقاعة كانت بتقع على «جرّب تاني» رغم إن الملف موجود —
+  /// وده كان بيبان كأن الميديا مكسورة وهي سليمة.
+  void _repairMissingMedia(Iterable<ChatMessage> messages) {
+    for (final m in messages) {
+      if (!(m.isImage || m.isVideo || m.isFile || m.isVoice)) continue;
+      final missingPath = m.attachmentPath == null;
+      // نسخة قديمة من الكاش: المسار موجود بس المصغرة/المدة اتحطوا في
+      // الداتابيز بعد ما الرسالة اتحفظت محليًا. `watchMessages` بيجيب
+      // الجديد والمتعدّل بس (revision)، فالرسالة دي ماكانتش بتتحدّث
+      // أبدًا — والفقاعة تفضل مربع فاضي رغم إن الصف فيه المصغرة.
+      final missingThumb =
+          m.isVideo && (m.thumbnailPath ?? '').isEmpty;
+      final missingDuration = m.isVideo && m.videoDurationMs <= 0;
+      if (!missingPath && !missingThumb && !missingDuration) continue;
+      if (!_repairTried.add(m.id)) continue;
+      unawaited(() async {
+        final full = await widget.repository.fetchMessage(
+          chatId: widget.chat.id,
+          messageId: m.id,
+        );
+        if (!mounted || full == null) return;
+        if (full.attachmentPath == null || full.seq != m.seq) return;
+        // لازم الصف الجديد يضيف حاجة فعلًا، وإلا النداء ده ملوش لازمة.
+        if ((full.thumbnailPath ?? '').isEmpty &&
+            m.isVideo &&
+            (m.thumbnailPath ?? '').isEmpty &&
+            full.videoDurationMs <= m.videoDurationMs) {
+          return;
+        }
+        final current = _bySeq[m.seq];
+        // ما نكتبش فوق نسخة أحدث وصلت في الوقت ده.
+        if (current != null && current.revision > m.revision) return;
+        setState(() => _bySeq[full.seq] = full);
+      }());
+    }
+  }
+
+  void _listen() {
+    if (_sub != null) return;
+    // التحديثات الحية للمحادثة دي بس (broadcast)، وبنبدأ من آخر seq عندنا
+    // في الكاش بدل "آخر 30" — عشان ما تبقاش فجوة بين الكاش والداتابيز
+    final cachedMax =
+        _bySeq.isEmpty ? 0 : _bySeq.keys.reduce((a, b) => a > b ? a : b);
+    _sub = widget.repository
+        .watchMessages(
+      widget.chat.id,
+      afterSeq: cachedMax,
+      afterRevision: _cachedRevision,
+    )
+        .listen(
+      (incoming) {
+        if (!mounted) return;
+        setState(() {
+          // عدّاد "وصل جديد وأنا مش تحت": بنعدّ اللي فوق آخر seq شفناه،
+          // عشان إعادة نفس الرسالة (تحديث) ما تتعدش مرتين.
+          if (!_atBottom) {
+            for (final m in incoming) {
+              if (m.senderId != widget.me.id && m.seq > _maxSeenSeq) {
+                _missedWhileAway++;
+              }
+            }
+          }
+          for (final m in incoming) {
+            // seq أعلى من اللي شفناه = رسالة جديدة فعلًا، مش تحديث.
+            if (m.seq > _maxSeenSeq) _fresh[m.id] = Duration.zero;
+            _bySeq[m.seq] = m;
+            if (m.seq > _maxSeenSeq) _maxSeenSeq = m.seq;
+          }
+          // الرسالة رجعت من السيرفر: نشيل نسختها المؤقتة
+          final acked =
+              incoming.map((m) => m.clientMsgId).whereType<String>().toSet();
+          if (acked.isNotEmpty) {
+            _outgoing.removeWhere((m) => acked.contains(m.clientMsgId));
+          }
+          _trimHeld();
+          _error = null;
+        });
+        _repairMissingMedia(incoming);
+        _scheduleCacheSave();
+        _loadReactionsSoon();
+        // جهازي استلم الرسايل دي: بلاغ التسليم للمُرسل (✓✓ الرمادية).
+        unawaited(DeliveryMarker.instance.markNow(widget.chat.id, _latestSeq));
+        // بنحفظ أعلى revision وصلناه: من غيره كل فتح للشات بيعيد تنزيل
+        // تاريخ المحادثة من revision = 0 (باندويدث مجاني بيتحرق).
+        var maxRev = _cachedRevision;
+        for (final m in incoming) {
+          if (m.revision > maxRev) maxRev = m.revision;
+        }
+        if (maxRev > _cachedRevision) {
+          _cachedRevision = maxRev;
+          unawaited(_store.saveRevision(widget.chat.id, maxRev));
+        }
+        // بنعلّم مقروء بس لو الرسايل ظاهرة على الشاشة فعلاً.
+        if (_atBottom) _scheduleRead();
+      },
+      onError: (Object e) {
+        if (!mounted) return;
+        if (e is ChatAccessRevoked) {
+          _handleRemoved();
+          return;
+        }
+        // مفيش نت: الشريط اللي فوق الكومبوزر بيقول كده أصلًا. شريط أحمر
+        // بـ«حصل خطأ غير متوقع» جنبه بيخلي المستخدم مش عارف يصدّق مين —
+        // وده كان بيحصل مع كل رسالة بتدخل الطابور.
+        if (isOfflineError(e) || !NetworkStatus.instance.isOnline) return;
+        setState(() => _error = AuthService.arabicError(e));
+      },
+    );
+    _startCatchUp();
+    _startChannelHealthCheck();
+  }
+
+  /// شبكة الأمان الأخيرة: كل 5 دقايق نتأكد إن القناة subscribed فعلًا
+  /// وإن السوكيت متصل. لو لأ: بنعيد الاشتراك، والاشتراك الجديد بيسحب
+  /// اللي فات، وبننادي التعافي كمان احتياطي.
+  void _startChannelHealthCheck() {
+    _healthTimer?.cancel();
+    _healthTimer = Timer.periodic(const Duration(minutes: 5), (_) { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+      unawaited(_checkChannelHealth());
+    });
+  }
+
+  Future<void> _checkChannelHealth() async {
+    final id = widget.chat.id;
+    if (widget.repository.isChatChannelSubscribed(id) &&
+        widget.repository.isRealtimeConnected) {
+      return;
+    }
+    final ok = await widget.repository.ensureChatChannelSubscribed(id);
+    if (!mounted) return;
+    if (!ok) {
+      // إعادة الاشتراك فشلت (نت واقف مثلًا). سؤال التعافي الدوري شغال
+      // أصلًا في الحالة دي، فمش محتاجين نعمل حاجة.
+      return;
+    }
+    await _catchUp();
+  }
+
+  // شبكة الأمان: لو قناة الـ realtime ماتت (نت فصل ورجع، السيرفر قطع الاتصال)
+  // مفيش إشارة بتيجي، فبنسأل الداتابيز لو فيه جديد — **بس** والقناة مش
+  // subscribed. القناة الشغالة بتبعت كل جديد فورًا، والسؤال الدوري معاها
+  // كان بيضيف استعلام فاضي كل 30 ثانية لكل شات مفتوح.
+  void _startCatchUp() {
+    _catchUpTimer?.cancel();
+    _catchUpTimer = Timer.periodic(
+      const Duration(seconds: 30), // design-lint: ok (مؤقت أو مهلة، مش حركة)
+      (_) {
+        if (widget.repository.isChatChannelSubscribed(widget.chat.id)) return;
+        unawaited(_catchUp());
+      },
+    );
+  }
+
+  void _stopCatchUp() {
+    _catchUpTimer?.cancel();
+    _catchUpTimer = null;
+    _healthTimer?.cancel();
+    _healthTimer = null;
+  }
+
+  /// بتجيب أي رسالة أحدث من آخر seq عندنا، لحد 5 صفحات في المرة.
+  Future<void> _catchUp() async {
+    if (_bySeq.isEmpty) return;
+    for (var page = 0; page < 5; page++) {
+      final newest = _bySeq.keys.reduce((a, b) => a > b ? a : b);
+      List<ChatMessage> rows;
+      try {
+        rows = await widget.repository.loadNewer(
+          chatId: widget.chat.id,
+          afterSeq: newest,
+        );
+      } catch (_) {
+        return; // نت أو صلاحيات — نحاول في الدورة الجاية
+      }
+      if (!mounted || rows.isEmpty) return;
+      setState(() {
+        for (final m in rows) {
+          _bySeq[m.seq] = m;
+        }
+        _trimHeld();
+        _error = null;
+      });
+      unawaited(DeliveryMarker.instance.markNow(widget.chat.id, _latestSeq));
+      if (rows.length < 50) return;
+    }
+  }
+
+  /// أحدث seq في الشات.
+  int get _latestSeq =>
+      _bySeq.isEmpty ? 0 : _bySeq.keys.reduce((a, b) => a > b ? a : b);
+
+  /// بنبلّغ السيرفر إننا قرأنا لحد آخر رسالة. مجمّعة (debounce) عشان
+  /// ما نعملش تحديث لكل رسالة بتوصل.
+  void _scheduleRead() {
+    _readTimer?.cancel();
+    _readTimer = Timer(const Duration(milliseconds: 600), () { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+      unawaited(_flushRead());
+    });
+  }
+
+  Future<void> _flushRead() async {
+    _readTimer?.cancel();
+    _readTimer = null;
+    // والتطبيق مقفول مفيش قراءة بتتبعت: المستخدم مش شايف الشاشة، وعلامة
+    // القراءة بتقول لصاحب الرسالة إنه اتقرأ — وده مش صح.
+    if (AppLockService.instance.isLocked) return;
+    final seq = _latestSeq;
+    if (seq <= 0 || seq <= _lastReadSent) return;
+    _lastReadSent = seq;
+    try {
+      await widget.repository.markRead(chatId: widget.chat.id, seq: seq);
+    } catch (_) {
+      // نت أو صلاحيات — نحاول تاني في المرة الجاية
+      _lastReadSent = 0;
+    }
+  }
+
+  int _lastReadSent = 0;
+
+  /// بنبعت إشارة "بيكتب" مش أكتر من مرة كل 3 ثواني.
+  void _signalTyping() {
+    if (!widget.chat.canWrite) return;
+    final now = DateTime.now();
+    if (now.difference(_lastTypingSent) < _typingThrottle) return;
+    _lastTypingSent = now;
+    unawaited(_typing.send());
+  }
+
+  /// اللي بيكتب دلوقتي — أسماء جاهزة للعرض.
+  List<String> get _typingNames {
+    final cutoff = DateTime.now().subtract(_typingLifetime);
+    return _typers.entries
+        .where((e) => e.value.isAfter(cutoff) && !_blockedIds.contains(e.key))
+        .map((e) {
+      final name = widget.chat.nameOf(e.key);
+      return name.isEmpty ? 'حد' : name;
+    }).toList();
+  }
+
+  /// بيحاول يبعت أي رسالة مستنية في المحادثة دي.
+  ///
+  /// بنقف عند أول فشل بدل ما نلف على الباقي: لو النت لسه قاطع، كل
+  /// محاولة هتاخد وقت من غير فايدة.
+  Future<void> _flushOutbox() async {
+    if (_flushing) return;
+    _flushing = true;
+    try {
+      await _flushOutboxInner();
+    } finally {
+      _flushing = false;
+    }
+  }
+
+  /// بتحوّل عناصر الطابور اللي ملفها ضاع لرسايل فاشلة ظاهرة.
+  ///
+  /// العنصر بيفضل في الطابور لحد ما المستخدم يشيله بنفسه، لأن السقوط
+  /// الصامت معناه إنه فاكر إن الصورة اتبعتت وهي ضاعت.
+  Future<void> _showLostFiles() async {
+    final pending = await Outbox.instance.forChat(widget.chat.id);
+    if (!mounted) return;
+    // حالتين بيوقفوا الطابور للأبد: الملف ضاع من الجهاز، أو الملف أكبر من
+    // الحد المسموح. الاتنين لازم يبانوا للمستخدم برسالة، مش يسيبوه فاكر
+    // إن الرسالة اتبعتت.
+    final lost = pending
+        .where((e) => e.lostFile || e.tooLarge || e.permanentError != null)
+        .toList();
+    if (lost.isEmpty) return;
+    setState(() {
+      for (final item in lost) {
+        final id = 'lost-${item.clientMsgId}';
+        if (_outgoing.any((m) => m.id == id)) continue;
+        final videoTooLarge =
+            MediaService.limitFor(mime: item.metadata?['mime'] as String?) ==
+                MediaService.maxVideoBytes;
+        _outgoing.add(ChatMessage(
+          id: id,
+          chatId: widget.chat.id,
+          seq: _localSeq(),
+          senderId: widget.me.id,
+          content: item.permanentError ??
+              (item.tooLarge
+                  ? (videoTooLarge
+                      ? 'الفيديو أكبر من الحد (١٥٠ ميجا) — مش هينفع يتبعت.'
+                      : 'الملف أكبر من الحد (١٥٠ ميجا) — مش هينفع يتبعت.')
+                  : 'الملف ده ضاع من الجهاز قبل ما يتبعت. ابعته تاني.'),
+          createdAt: item.createdAt,
+          clientMsgId: item.clientMsgId,
+          localStatus: MessageStatus.failed,
+        ));
+      }
+    });
+  }
+
+  Future<void> _flushOutboxInner() async {
+    final pending = await Outbox.instance.forChat(widget.chat.id);
+    if (!mounted) return;
+    setState(() {
+      _outboxCount = pending.where((e) => !e.failed).length;
+      _outboxFailed = pending.where((e) => e.failed).length;
+      // بعد reload الرسايل المؤقتة مش موجودة في الذاكرة: من غير ما نرجّعها
+      // المستخدم بيفتح المحادثة ومالقاش الرسالة اللي كان بعتها — يعني
+      // ضياع في نظره حتى لو هي في الطابور.
+      _restorePendingBubbles(pending);
+    });
+    _syncOutboxRetryTimer();
+    await _showLostFiles();
+    if (pending.isEmpty) return;
+
+    await OutboxFlusher.flush(
+      repository: widget.repository,
+      uid: widget.me.id,
+      chatId: widget.chat.id,
+    );
+    // اللي اتبعت بقى رسالة عادية: بنجيب أحدث نسخة من السيرفر.
+    try {
+      final refreshed = await widget.repository.loadNewer(
+        chatId: widget.chat.id,
+        afterSeq: _latestSeq,
+        limit: 50,
+      );
+      if (mounted && refreshed.isNotEmpty) {
+        setState(() {
+          for (final m in refreshed) {
+            _bySeq[m.seq] = m;
+          }
+        });
+      }
+    } catch (_) {
+      // مش حرج: الإشارة الحية هتجيبها
+    }
+    final remaining = await Outbox.instance.forChat(widget.chat.id);
+    if (!mounted) return;
+    final acked =
+        _bySeq.values.map((m) => m.clientMsgId).whereType<String>().toSet();
+    setState(() {
+      _outboxCount = remaining.where((e) => !e.failed).length;
+      _outboxFailed = remaining.where((e) => e.failed).length;
+      // اللي اتبعت فعلاً ووصل السيرفر: نشيل نسخته المؤقتة
+      _outgoing.removeWhere((m) => acked.contains(m.clientMsgId));
+      _restorePendingBubbles(remaining);
+    });
+    _syncOutboxRetryTimer();
+  }
+
+  /// بترجّع رسايل الطابور للشاشة كفقاعات "بتتبعت".
+  ///
+  /// بتشتغل بعد reload أو فتح المحادثة: الطابور محفوظ على الجهاز، فلازم
+  /// يبان للمستخدم إن رسالته لسه موجودة ومستنية — مش تختفي في صمت.
+  void _restorePendingBubbles(List<OutboxItem> pending) {
+    final acked = _bySeq.values
+        .map((m) => m.clientMsgId)
+        .whereType<String>()
+        .toSet();
+    for (final item in pending) {
+      if (item.kind != 'send') continue;
+      // دول بيتعرضوا في _showLostFiles برسالة واضحة.
+      if (item.lostFile || item.tooLarge || item.permanentError != null) {
+        continue;
+      }
+      if (acked.contains(item.clientMsgId)) continue;
+      if (_outgoing.any((m) => m.clientMsgId == item.clientMsgId)) continue;
+      _outgoing.add(ChatMessage(
+        id: 'local-${item.clientMsgId}',
+        chatId: widget.chat.id,
+        seq: _localSeq(),
+        senderId: widget.me.id,
+        content: item.text,
+        type: item.type,
+        createdAt: item.createdAt,
+        replyTo: item.replyTo,
+        metadata: item.metadata,
+        clientMsgId: item.clientMsgId,
+        localStatus:
+            item.failed ? MessageStatus.failed : MessageStatus.sending,
+      ));
+    }
+  }
+
+  /// بحث في رسايل المحادثة. النتيجة اللي تدوس عليها بتفتح مكانها في الشات،
+  /// ولو مش محمّلة بنضيفها للذاكرة عشان تتعرض في مكانها الصح.
+  Future<void> _openSearch() async {
+    final picked = await showAppSheet<ChatMessage>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => SearchMessagesSheet(
+        repository: widget.repository,
+        chatId: widget.chat.id,
+        // الرسايل اللي على الشاشة: البحث المحلي فيها بيرجّع نتايج فورًا.
+        localMessages: _bySeq.values.toList(growable: false),
+      ),
+    );
+    if (picked == null || !mounted) return;
+
+    setState(() => _bySeq[picked.seq] = picked);
+    // نتيجة البحث: نمرّر الـseq كمان عشان `_jumpToSeq` تعرف تحمّل حوالين
+    // الرسالة وتقرّب المكان قبل ensureVisible (القايمة lazy).
+    unawaited(_jumpToSeq(seq: picked.seq, messageId: picked.id));
+  }
+
+  /// بيفتح النافذة حوالين رسالة مش محمّلة، وبعدين بيروح لها.
+  ///
+  /// من غيرها: نتيجة بحث أو إشعار أو رد على رسالة قديمة كان بيقول
+  /// "اسحب لفوق" — وده مش حل.
+  Future<void> _jumpToSeq({int? seq, String? messageId}) async {
+    // المسار السريع مسموح بس لو الفقاعة **مبنية فعلًا**. وجود الرسالة في
+    // `_bySeq` مش كفاية: القايمة lazy، والفقاعة البعيدة مش موجودة،
+    // فـ`_scrollToBubble` كانت بتدور عليها 12 مرة وتستسلم — وده اللي كان
+    // بيخلي نتيجة البحث تقفل الشيت وتفضل القايمة مكانها.
+    bool built(int targetSeq) =>
+        _bubbleKeys[_bySeq[targetSeq]?.id]?.currentContext != null;
+    if (seq != null && _bySeq.containsKey(seq)) {
+      if (built(seq)) {
+        _scrollToBubble(_bySeq[seq]!.id);
+      } else {
+        _approximateJump(seq);
+        _scrollToBubble(_bySeq[seq]!.id);
+      }
+      return;
+    }
+    // الرسالة موجودة في الذاكرة بس الفقاعة مش مبنية (قايمة lazy): بنقرّب
+    // المكان بالـseq، وبعدها `_scrollToBubble` بتظبّط بدقة.
+    if (seq == null && messageId != null) {
+      for (final m in _bySeq.values) {
+        if (m.id == messageId) {
+          if (_bubbleKeys[m.id]?.currentContext != null) {
+            _scrollToBubble(m.id);
+          } else {
+            _approximateJump(m.seq);
+            _scrollToBubble(m.id);
+          }
+          return;
+        }
+      }
+    }
+    try {
+      final window = await widget.repository.loadAround(
+        chatId: widget.chat.id,
+        seq: seq,
+        messageId: messageId,
+      );
+      if (!mounted) return;
+      if (window.isEmpty) {
+        _toast('الرسالة مش موجودة — يمكن اتحذفت');
+        return;
+      }
+      setState(() {
+        for (final m in window) {
+          _bySeq[m.seq] = m;
+        }
+        _hasMore = true;
+      });
+      final target = (seq != null ? _bySeq[seq] : null) ??
+          window.firstWhere(
+            (m) => messageId == null || m.id == messageId,
+            orElse: () => window.first,
+          );
+      _approximateJump(target.seq);
+      _scrollToBubble(target.id);
+    } catch (e) {
+      if (mounted) _toast(AuthService.arabicError(e));
+    }
+  }
+
+  /// سكرول لرسالة معروضة. الفقاعة ممكن تكون لسه ما اتبنتش، فبنحاول
+  /// تاني بعد فريم بدل ما نقول "مش موجودة".
+  /// تقريب مكان رسالة مش مبنية: القايمة معكوسة، فالفهرس من تحت × ارتفاع
+  /// تقديري. الغرض إن الفقاعة تدخل نطاق البناء فيقدر `ensureVisible` يظبّطها.
+  void _approximateJump(int seq) {
+    if (!_scroll.hasClients) return;
+    final ordered = _visible();
+    final index = ordered.indexWhere((m) => m.seq == seq);
+    if (index < 0) return;
+    final fromBottom = ordered.length - 1 - index;
+    final estimate = (fromBottom * 64.0)
+        .clamp(0.0, _scroll.position.maxScrollExtent);
+    _scroll.jumpTo(estimate);
+  }
+
+  void _scrollToBubble(String messageId, {int attempt = 0}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final ctx = _bubbleKeys[messageId]?.currentContext;
+      if (ctx != null) {
+        Scrollable.ensureVisible(
+          ctx,
+          duration: context.motion.normal,
+          alignment: 0.35,
+        );
+        setState(() => _highlightedMessageId = messageId);
+        Future<void>.delayed(const Duration(milliseconds: 1400), () { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+          if (mounted && _highlightedMessageId == messageId) {
+            setState(() => _highlightedMessageId = null);
+          }
+        });
+        return;
+      }
+      // الفقاعة مش مبنية لسه: القايمة معكوسة وبناء العنصر بياخد أكتر من
+      // فريم على الشات الطويل، و3 محاولات مكانوش كفاية (نتيجة البحث
+      // كانت بتقفل البحث وتفضل القايمة مكانها). بنحاول أطول شوية بفاصل
+      // صغير بدل ما نستسلم.
+      if (attempt < 12) {
+        Future<void>.delayed(const Duration(milliseconds: 60), () { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+          if (mounted) _scrollToBubble(messageId, attempt: attempt + 1);
+        });
+      }
+    });
+  }
+
+  /// ردود الفعل للرسايل المعروضة دلوقتي.
+  ///
+  /// [onlyMissing] بيستخدم لما توصل رسالة جديدة: بنسأل عن الرسايل الجديدة
+  /// بس وبنضيف النتيجة على اللي عندنا، بدل ما نعيد سؤال الشاشة كلها مع كل
+  /// رسالة.
+  Future<void> _loadReactions({bool onlyMissing = false}) async {
+    final ids = _visible()
+        .map((m) => m.id)
+        .where((id) => !onlyMissing || !_reactionsLoaded.contains(id))
+        .toList();
+    if (ids.isEmpty) return;
+    try {
+      final map = await widget.repository.loadReactions(
+        chatId: widget.chat.id,
+        messageIds: ids,
+      );
+      if (!mounted) return;
+      setState(() {
+        _reactions = onlyMissing
+            ? <String, ReactionSummary>{..._reactions, ...map}
+            : map;
+        _reactionsLoaded.addAll(ids);
+      });
+    } catch (_) {
+      // الترحيل لسه ما اتطبقش — الشات شغال من غير ردود
+    }
+  }
+
+  /// ردود الفعل للرسايل اللي لسه ما سألناش عنها.
+  ///
+  /// أول فتح للمحادثة بيجيب الرسايل بعد [_boot]، فلازم نعيد السؤال لما
+  /// تظهر رسايل جديدة — وإلا الشيبس مش بتظهر غير لما تبعت رسالة.
+  void _loadReactionsSoon() {
+    if (_visible().every((m) => _reactionsLoaded.contains(m.id))) return;
+    _reactionRefresh?.cancel();
+    _reactionRefresh = Timer(const Duration(milliseconds: 300), () { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+      final missing = _visible().any((m) => !_reactionsLoaded.contains(m.id));
+      if (missing) unawaited(_loadReactions(onlyMissing: true));
+    });
+  }
+
+  Future<void> _react(ChatMessage message, String emoji) async {
+    try {
+      await widget.repository
+          .toggleReaction(messageId: message.id, emoji: emoji);
+      await _loadReactions();
+    } catch (e) {
+      if (mounted) _toast(AuthService.arabicError(e));
+    }
+  }
+
+  Future<void> _loadStarred() async {
+    try {
+      final starred = await widget.repository.myStarredMessages();
+      if (!mounted) return;
+      setState(() => _starred = starred.map((m) => m.id).toSet());
+    } catch (_) {
+      // الترحيل لسه ما اتطبقش — النجمة مش هتظهر، والباقي شغال
+    }
+  }
+
+  Future<void> _toggleStar(ChatMessage message) async {
+    final on = _starred.contains(message.id);
+    try {
+      if (on) {
+        await widget.repository.unstarMessage(message.id);
+      } else {
+        await widget.repository.starMessage(message.id);
+      }
+      if (!mounted) return;
+      setState(() {
+        if (on) {
+          _starred.remove(message.id);
+        } else {
+          _starred.add(message.id);
+        }
+      });
+      _toast(on ? 'اتشالت من المحفوظات' : 'اتحفظت');
+    } catch (e) {
+      if (mounted) _toast(AuthService.arabicError(e));
+    }
+  }
+
+  /// مسح المحادثة عندي: بنمسح من عندي بس، وبنعلّم آخر رقم كمقروء عشان
+  /// شارة غير المقروء تختفي (الرقم في السيرفر مش بيتغير بالمسح).
+  Future<void> _clearChat() async {
+    final sure = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('تمسح المحادثة؟'),
+        content: const Text(
+            'الرسايل هتختفي من عندك انت بس. الطرف التاني هيفضل شايفها.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('لا'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('امسح'),
+          ),
+        ],
+      ),
+    );
+    if (sure != true) return;
+
+    try {
+      final seq = _latestSeq > 0 ? _latestSeq : widget.chat.seq;
+      await widget.repository.clearChat(widget.chat.id);
+      if (seq > 0) {
+        try {
+          await widget.repository.markRead(chatId: widget.chat.id, seq: seq);
+        } catch (_) {}
+      }
+      if (!mounted) return;
+      setState(_bySeq.clear);
+      _toast('اتمسحت');
+    } catch (e) {
+      if (mounted) _toast(AuthService.arabicError(e));
+    }
+  }
+
+  Future<void> _loadFlags() async {
+    try {
+      final flags = await widget.repository.loadChatFlags();
+      if (!mounted) return;
+      final mine = flags[widget.chat.id] ?? const ChatFlags();
+      setState(() => _flags = mine);
+      // الخلفية بتيجي مع نفس النداء — لو الجهاز لسه معندهوش حاجة، ناخدها.
+      if (mine.wallpaper != null) {
+        await _wallpapers.syncFromServer(<String, ChatWallpaper>{
+          widget.chat.id: ChatWallpaper.fromJson(mine.wallpaper),
+        });
+        if (mounted) await _loadWallpaper();
+      }
+    } catch (_) {
+      // الترحيل لسه ما اتطبقش — القائمة بتفضل شغالة من غيره
+    }
+  }
+
+  /// تغيير اسم المجموعة — للأدمن والمالك بس (القاعدة في الداتابيز).
+  Future<void> _renameGroup() async {
+    final current = _titleOverride ?? widget.chat.titleFor(widget.me.id);
+    final controller = TextEditingController(text: current);
+    final name = await showAppDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('اسم المجموعة'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLength: 60,
+          decoration: const InputDecoration(labelText: 'الاسم'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('إلغاء'),
+          ),
+          TextButton(
+            onPressed: () =>
+                Navigator.of(dialogContext).pop(controller.text.trim()),
+            child: const Text('حفظ'),
+          ),
+        ],
+      ),
+    );
+    if (name == null || name.isEmpty || name == current) return;
+
+    try {
+      await widget.repository.renameChat(chatId: widget.chat.id, title: name);
+      if (!mounted) return;
+      setState(() => _titleOverride = name);
+      _toast('اتغير');
+    } catch (e) {
+      if (mounted) _toast(AuthService.arabicError(e));
+    }
+  }
+
+  /// خروج من المجموعة. المالك الوحيد مش يقدر يخرج — الداتابيز بترفض
+  /// وبنقول السبب من غير ما نحاول.
+  Future<void> _leaveGroup() async {
+    final sure = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('تخرج من المجموعة؟'),
+        content: const Text(
+            'هتخرج ومش هيوصلك رسايل منها تاني. تقدر ترجع لو حد ضافك.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('لا'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('اخرج'),
+          ),
+        ],
+      ),
+    );
+    if (sure != true) return;
+
+    try {
+      await widget.repository.leaveChat(widget.chat.id);
+      if (!mounted) return;
+      Navigator.of(context).pop();
+    } catch (e) {
+      if (mounted) _toast(AuthService.arabicError(e));
+    }
+  }
+
+  /// صورة المجموعة: بتترفع على نفس الباكت ونفس المسار
+  /// chat-media/<chat_id>/<uid>/<file> اللي الصور بتترفع عليه،
+  /// والمسار بس هو اللي بيتحفظ على المحادثة.
+  Future<void> _changeGroupPhoto() async {
+    await askForPermission(context, AppPermission.photos);
+    if (!mounted) return;
+    PickedMedia? picked;
+    try {
+      picked = await MediaService.instance.pickImage();
+    } on ImageFormatUnsupported catch (e) {
+      _toast(e.message);
+      return;
+    } catch (_) {
+      _toast('مش قادر أفتح المعرض');
+      return;
+    }
+    if (picked == null || !mounted) return;
+    try {
+      // نفس مسار صورة البروفايل: قص مربع وضغط، فالنتيجة صورة صغيرة
+      // ومربعة زي واتساب بدل صورة كاميرا كاملة.
+      final raw = await picked.file.readAsBytes();
+      if (!mounted) return;
+      final cropped = await Navigator.of(context).push<Uint8List>(
+        appVerticalPageRoute<Uint8List>(
+          (_) => AvatarCropScreen(bytes: raw),
+        ),
+      );
+      if (cropped == null || !mounted) return;
+      final jpeg = await AvatarService.instance.compress(cropped);
+      final stamp = DateTime.now().millisecondsSinceEpoch;
+      final dir = await getTemporaryDirectory();
+      final tmp = File('${dir.path}/group_$stamp.jpg');
+      await tmp.writeAsBytes(jpeg, flush: true);
+      final path = await MediaService.instance.upload(
+        chatId: widget.chat.id,
+        uid: widget.me.id,
+        media: PickedMedia(
+          file: tmp,
+          name: 'group_$stamp.jpg',
+          mime: 'image/jpeg',
+          size: jpeg.length,
+          isImage: true,
+        ),
+      );
+      await widget.repository.setChatPhoto(chatId: widget.chat.id, path: path);
+      // المتجر بيحدّث صورة الجروب في كل مكان ظاهر (القايمة/الهيدر).
+      AvatarStore.instance.setChat(widget.chat.id, path);
+      if (!mounted) return;
+      setState(() {
+        _photoOverride = path;
+        _photoChanged = true;
+      });
+      _toast('اتغيرت');
+    } on AvatarRejected catch (e) {
+      if (mounted) _toast(e.message);
+    } catch (e) {
+      if (mounted) _toast(AuthService.arabicError(e));
+    }
+  }
+
+  Future<void> _chatMenu(String action) async {
+    try {
+      switch (action) {
+        case 'search':
+          _openSearch();
+        case 'call':
+          _startVoiceCall();
+        case 'callHistory':
+          _openCallHistory();
+          return;
+        case 'mute8':
+          await widget.repository.setChatMute(
+            widget.chat.id,
+            DateTime.now().add(const Duration(hours: 8)), // design-lint: ok (مؤقت أو مهلة، مش حركة)
+          );
+        case 'mute7':
+          await widget.repository.setChatMute(
+            widget.chat.id,
+            DateTime.now().add(const Duration(days: 7)),
+          );
+        case 'muteForever':
+          // كتم دائم: نفس عمود muted_until بتاريخ بعيد (زي القايمة).
+          await widget.repository.setChatMute(
+            widget.chat.id,
+            DateTime.utc(9999, 12, 31),
+          );
+        case 'unmute':
+          await widget.repository.setChatMute(widget.chat.id, null);
+        case 'pin':
+          await widget.repository.setChatPin(widget.chat.id, !_flags.pinned);
+        case 'rename':
+          await _renameGroup();
+          return;
+        case 'leave':
+          await _leaveGroup();
+          return;
+        case 'photo':
+          await _changeGroupPhoto();
+          return;
+        case 'wallpaper':
+          await _openWallpaperSheet();
+          return;
+        case 'block':
+          await _toggleBlock();
+          return;
+        case 'copyLink':
+          await _copyChatLink();
+          return;
+        case 'clear':
+          await _clearChat();
+          return;
+        case 'disappearing':
+          await _pickDisappearing();
+          return;
+      }
+      await _loadFlags();
+      if (mounted) _toast('تم');
+    } catch (e) {
+      if (mounted) _toast(AuthService.arabicError(e));
+    }
+  }
+
+  Future<void> _loadPinned() async {
+    try {
+      final pinned = await widget.repository.pinnedMessages(widget.chat.id);
+      if (!mounted) return;
+      setState(() => _pinned = pinned);
+    } catch (_) {
+      // patch_033 لسه ما اتطبقش: الشات شغال من غير مثبت
+    }
+  }
+
+  /// مين يقدر يثبت: أي عضو في الفردية، وأدمن/مالك في المجموعة.
+  bool get _canPin => !widget.chat.isGroup || widget.chat.isAdmin;
+
+  /// المحفوظات: جروب بعضو واحد (أنا)، بس مش جروب في الواجهة.
+  bool get _isSavedChat => SavedChat.isSaved(widget.chat, widget.me.id);
+
+  /// نسخ الرسايل النصية المختارة.
+  Future<void> _copySelection() async {
+    final texts = _visible()
+        .where((m) => _selection.contains(m.id) && m.content.trim().isNotEmpty)
+        .map((m) => m.content)
+        .toList();
+    if (texts.isEmpty) {
+      _toast('مفيش نص في المختار');
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: texts.join('\n')));
+    if (mounted) {
+      setState(() => _selection.clear());
+      _toast('اتنسخ');
+    }
+  }
+
+  Future<void> _starSelection() async {
+    final ids = List<String>.from(_selection);
+    var failed = 0;
+    for (final id in ids) {
+      try {
+        await widget.repository.starMessage(id);
+      } catch (_) {
+        failed++;
+      }
+    }
+    if (!mounted) return;
+    setState(() => _selection.clear());
+    _toast(failed == 0 ? 'اتحفظوا' : 'اتحفظ ${Ar.number(ids.length)}، و${Ar.number(failed)} فشلوا');
+  }
+
+  /// حذف جماعي عندي أنا بس — نداء واحد للسيرفر.
+  Future<void> _deleteSelection() async {
+    final ids = List<String>.from(_selection);
+    if (ids.isEmpty) return;
+    final ok = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('حذف ${Ar.number(ids.length)} رسالة؟'),
+        content: Text(
+          'هتتشال من عندك انت بس. الطرف التاني هيفضل شايفها.',
+          style: context.typography.body,
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('إلغاء'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('احذف'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    try {
+      await widget.repository.deleteMyMessages(ids);
+      if (!mounted) return;
+      setState(() {
+        for (final m in _visible()) {
+          if (ids.contains(m.id)) _bySeq.remove(m.seq);
+        }
+        _selection.clear();
+      });
+      _toast('اتشالوا');
+    } catch (e) {
+      if (mounted) _toast(AuthService.arabicError(e));
+    }
+  }
+
+  Future<void> _togglePin(ChatMessage message) async {
+    final already = _pinned.any((m) => m.id == message.id);
+    try {
+      if (already) {
+        await widget.repository.unpinMessage(
+          chatId: widget.chat.id,
+          messageId: message.id,
+        );
+      } else {
+        await widget.repository.pinMessage(
+          chatId: widget.chat.id,
+          messageId: message.id,
+        );
+      }
+      await _loadPinned();
+      if (mounted) _toast(already ? 'اتشال التثبيت' : 'اتثبتت');
+    } catch (e) {
+      if (mounted) _toast(AuthService.arabicError(e));
+    }
+  }
+
+  /// شريط المثبت فوق الرسايل: العدد وأحدث رسالة، والدوس بيروح لها.
+  /// تسمية المدة بالعربي (نفس القيم اللي السيرفر بيقبلها).
+  String _disappearingLabel(int seconds) => switch (seconds) {
+        86400 => '٢٤ ساعة',
+        604800 => '٧ أيام',
+        _ => '',
+      };
+
+  /// بيشيل من الشاشة أي رسالة عدّى وقتها.
+  ///
+  /// السيرفر بيخفيها بـRLS في نفس اللحظة، بس الشات المفتوح عنده الصف في
+  /// الذاكرة، فمن غير المؤقت ده البابل بتفضل ظاهرة لحد ما الشات يتعاد
+  /// تحميله — وده بالظبط اللي المفروض ما يحصلش.
+  void _pruneExpired() {
+    if (!mounted) return;
+    // الوقت الموثوق مش ساعة الجهاز: قفزة في الساعة كانت بتمسح رسايل
+    // لسه وقتها من الشات المفتوح.
+    final now = WallClock.now();
+    final before = _bySeq.length;
+    _bySeq.removeWhere((_, m) => m.isExpiredAt(now));
+    _outgoing.removeWhere((m) => m.isExpiredAt(now));
+    if (_bySeq.length == before) return;
+    setState(() {});
+    _scheduleCacheSave();
+  }
+
+  /// شيت اختيار مدة الاختفاء: مقفولة / ٢٤ ساعة / ٧ أيام.
+  Future<void> _pickDisappearing() async {
+    final options = <int, String>{
+      0: 'مقفولة',
+      86400: '٢٤ ساعة',
+      604800: '٧ أيام',
+    };
+    final picked = await showAppSheet<int>(
+      context: context,
+      showDragHandle: true,
+      // الشيت بيتلف لو المحتوى أطول من المساحة (تكبير نص أو شاشة قصيرة)،
+      // بدل ما الـColumn يطفح بـoverflow.
+      builder: (sheetContext) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: context.spacing.lg,
+                vertical: context.spacing.sm,
+              ),
+              child: Text(
+                'الرسايل المختفية',
+                style: context.typography.listTitle,
+              ),
+            ),
+            for (final entry in options.entries)
+              ListTile(
+                leading: Icon(
+                  entry.key == _disappearingSeconds
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_unchecked,
+                  color: entry.key == _disappearingSeconds
+                      ? context.colors.primary
+                      : context.colors.textSecondary,
+                ),
+                title: Text(entry.value, style: context.typography.body),
+                onTap: () => Navigator.of(sheetContext).pop(entry.key),
+              ),
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                context.spacing.lg,
+                context.spacing.sm,
+                context.spacing.lg,
+                context.spacing.lg,
+              ),
+              child: Text(
+                'الرسايل الجديدة بس اللي بتختفي، والعدّاد بيبدأ من لحظة الإرسال. '
+                'لما الوقت يخلص الرسالة بتختفي عند الكل، وملفاتها بتتشال من التخزين.',
+                style: context.typography.caption
+                    .copyWith(color: context.colors.textSecondary),
+              ),
+            ),
+          ],
+        ),
+        ),
+      ),
+    );
+    if (picked == null || picked == _disappearingSeconds) return;
+    try {
+      await widget.repository.setChatDisappearing(widget.chat.id, picked);
+      if (!mounted) return;
+      setState(() => _disappearingSeconds = picked);
+      _toast(
+        picked == 0
+            ? 'الرسايل المختفية اتقفلت'
+            : 'الرسايل الجديدة هتختفي بعد ${_disappearingLabel(picked)}',
+      );
+    } catch (e) {
+      if (mounted) _toast(AuthService.arabicError(e));
+    }
+  }
+
+  /// شريط ثابت تحت الهيدر بيقول إن الاختفاء مفعّل، وبيوصل لنفس الشيت.
+  Widget _disappearingBar() {
+    if (_disappearingSeconds <= 0) return const SizedBox.shrink();
+    final c = AppChatColors.of(context);
+    return Material(
+      color: c.inputBarBg,
+      child: InkWell(
+        onTap: _pickDisappearing,
+        child: Container(
+          width: double.infinity,
+          padding: EdgeInsets.symmetric(
+            horizontal: context.spacing.lg,
+            vertical: context.spacing.sm,
+          ),
+          decoration: BoxDecoration(
+            border: Border(bottom: BorderSide(color: c.barDivider)),
+          ),
+          child: Row(
+            children: <Widget>[
+              Icon(Icons.timer_outlined, size: 16, color: c.inputIcon),
+              SizedBox(width: context.spacing.sm),
+              Expanded(
+                child: Text(
+                  'الرسايل بتختفي بعد ${_disappearingLabel(_disappearingSeconds)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: context.typography.caption
+                      .copyWith(color: c.incomingText),
+                ),
+              ),
+              Icon(Icons.chevron_right, size: 16, color: c.inputIcon,
+                  textDirection: TextDirection.rtl),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _pinnedBar() {
+    if (_pinned.isEmpty) return const SizedBox.shrink();
+    final newest = _pinned.first;
+    final label = newest.isImage
+        ? 'صورة'
+        : newest.isVideo
+            ? 'فيديو'
+            : newest.isFile
+                ? (newest.attachmentName ?? 'ملف')
+                : newest.isVoice
+                    ? 'رسالة صوتية'
+                    : newest.content;
+    final c = AppChatColors.of(context);
+    return Material(
+      color: c.inputBarBg,
+      child: InkWell(
+        onTap: () => _jumpToSeq(seq: newest.seq, messageId: newest.id),
+        child: Container(
+          width: double.infinity,
+          // المواصفة: pinnedBarMinHeight 48 (توكن محلي، مش في جدول ٤).
+          constraints: const BoxConstraints(minHeight: _pinnedBarMinHeight),
+          decoration: BoxDecoration(
+            color: context.colors.card,
+            border: Border(bottom: BorderSide(color: c.barDivider)),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              // شريط جانبي primary بعرض u3 عند start.
+              Container(width: Space.u3, color: context.colors.primary),
+              Expanded(
+                child: Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: context.spacing.lg,
+                    vertical: context.spacing.sm,
+                  ),
+                  child: Row(
+            children: <Widget>[
+              Icon(Icons.push_pin_outlined, size: 16, color: c.inputIcon),
+              SizedBox(width: context.spacing.sm),
+              Expanded(
+                child: Text(
+                  label.isEmpty ? 'رسالة مثبتة' : label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12, color: c.incomingText), // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+                ),
+              ),
+              if (_pinned.length > 1)
+                Text(
+                  '${Ar.number(_pinned.length)} مثبتة',
+                  style: context.typography.meta.copyWith(color: context.colors.textSecondary),
+                ),
+                  ],
+                ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _loadBlocked() async {
+    try {
+      final ids = await widget.repository.myBlockedIds();
+      if (!mounted) return;
+      setState(() {
+        _blockedIds
+          ..clear()
+          ..addAll(ids);
+        final other = _otherMemberId;
+        _otherBlocked = other != null && _blockedIds.contains(other);
+      });
+    } catch (_) {
+      // الجدول مش موجود أو النت واقف: الشات شغال عادي
+    }
+  }
+
+  String? get _otherMemberId {
+    if (widget.chat.isGroup) return null;
+    for (final id in widget.chat.memberIds) {
+      if (id != widget.me.id) return id;
+    }
+    return null;
+  }
+
+  Future<void> _toggleBlock() async {
+    final other = _otherMemberId;
+    if (other == null) return;
+    final blocking = !_otherBlocked;
+    final name = widget.chat.nameOf(other);
+    final ok = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(blocking ? 'حظر $name؟' : 'إلغاء حظر $name؟'),
+        content: Text(
+          blocking
+              ? 'مش هيقدر يبعتلك رسايل، والمحادثة دي هتختفي من القايمة. تقدر ترجع في أي وقت من الإعدادات.'
+              : 'هتقدر تتكلموا تاني والمحادثة هترجع للقايمة.',
+          style: context.typography.body,
+        ),
+        actions: <Widget>[
+          // الفعل الخطير أحمر ومفصول عن الآمن، والآمن هو الافتراضي
+          // (autofocus) — قبل كده الاتنين كانوا بنفس اللون وجنب بعض،
+          // فضغطة غلط حظرت حساب حقيقي.
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('إلغاء'),
+          ),
+          TextButton(
+            style: TextButton.styleFrom(
+              foregroundColor: context.colors.danger,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(blocking ? 'احظر' : 'إلغاء الحظر'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    try {
+      if (blocking) {
+        await widget.repository.blockUser(other);
+        if (!mounted) return;
+        setState(() {
+          _blockedIds.add(other);
+          _otherBlocked = true;
+        });
+        _toast('اتحظر — المحادثة هتختفي من القايمة');
+        Navigator.of(context).maybePop();
+      } else {
+        await widget.repository.unblockUser(other);
+        if (!mounted) return;
+        setState(() {
+          _blockedIds.remove(other);
+          _otherBlocked = false;
+        });
+        _toast('اتفك الحظر');
+      }
+    } catch (e) {
+      if (mounted) _toast(AuthService.arabicError(e));
+    }
+  }
+
+  Future<void> _restoreDraft() async {
+    final draft = await _drafts.load(widget.chat.id);
+    if (!mounted || draft.isEmpty || _input.text.isNotEmpty) return;
+    _lastSavedDraft = draft;
+    _input.text = draft;
+    _input.selection = TextSelection.collapsed(offset: draft.length);
+  }
+
+  /// بنحفظ المسودة بعد ما المستخدم يسكت شوية، مش مع كل حرف.
+  void _saveDraftSoon() {
+    _draftTimer?.cancel();
+    _draftTimer = Timer(const Duration(milliseconds: 500), () { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+      final text = _input.text;
+      if (text == _lastSavedDraft) return;
+      _lastSavedDraft = text;
+      unawaited(_drafts.save(widget.chat.id, text));
+    });
+  }
+
+  Future<void> _loadWallpaper() async {
+    final wallpaper = await _wallpapers.get(widget.chat.id);
+    if (!mounted) return;
+    if (wallpaper.kind != _wallpaper.kind ||
+        wallpaper.colorA != _wallpaper.colorA ||
+        wallpaper.sha256 != _wallpaper.sha256 ||
+        wallpaper.dim != _wallpaper.dim) {
+      setState(() => _wallpaper = wallpaper);
+    }
+  }
+
+  Future<void> _openWallpaperSheet() async {
+    final result = await showAppSheet<ChatWallpaper>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) => ChatWallpaperSheet(
+        initial: _wallpaper,
+        store: _wallpapers,
+      ),
+    );
+    if (result == null) return;
+    // الشيت بيرجّع نفس القيمة اللي اتمررت له لو المستخدم مالمسش حاجة، فلو
+    // كتبناها على السيرفر كنا بنرجّع الخلفية القديمة بعد ما تتمسح. بنقارن
+    // قبل الـsetState عشان منكتبش نفس القيمة مرتين.
+    final previous = _wallpaper;
+    setState(() => _wallpaper = result);
+    if (result != previous) await _wallpapers.set(widget.chat.id, result);
+  }
+
+  /// بترفع السقفين للأمام بس. مصدرهم ثلاث طرق (أول تحميل، إشارة realtime،
+  /// ودورة تأمين)، وأي واحدة ممكن توصل متأخرة — فمن غير القاعدة دي كان
+  /// ممكن المستخدم يشوف ✓✓ أزرق بيرجع رمادي.
+  void _applyCeilings({int? delivered, int? read}) {
+    final next = _ceilings.advancedBy(delivered: delivered, read: read);
+    if (next == _ceilings || !mounted) return;
+    setState(() => _ceilings = next);
+  }
+
+  Future<void> _refreshCeilings() async {
+    try {
+      final value = await widget.repository.fetchCeilings(widget.chat.id);
+      _applyCeilings(delivered: value.delivered, read: value.read);
+    } catch (_) {
+      // نت أو صلاحيات — نحاول في الدورة الجاية
+    }
+  }
+
+  Future<void> _stopListening() async {
+    _stopCatchUp();
+    final current = _sub;
+    _sub = null;
+    await current?.cancel();
+  }
+
+  /// بنحتفظ بأحدث [_maxHeld] رسالة بس، عشان جلسة طويلة ما تكلّفش ذاكرة.
+  ///
+  /// **ممنوع** نرمي رسالة معروضة على الشاشة: لو المستخدم طالع فوق يقرأ
+  /// القديم ووصلت رسالة جديدة، التقليم القديم كان بياخد أقدم الرسايل —
+  /// اللي هي اللي قدامه بالظبط — فالقايمة تنط من مكانها والرسالة اللي
+  /// بيقراها تختفي. بنقف عند أقدم فقاعة **مبنية** دلوقتي، والباقي
+  /// بيتشال لما يرجع لتحت.
+  void _trimHeld() {
+    if (_bySeq.length <= _maxHeld) return;
+    final keys = _bySeq.keys.toList()..sort();
+    var drop = keys.length - _maxHeld;
+    for (var i = 0; i < keys.length; i++) {
+      final message = _bySeq[keys[i]];
+      if (message == null) continue;
+      if (_bubbleKeys[message.id]?.currentContext == null) continue;
+      // أقدم فقاعة على الشاشة: كل اللي قبلها مش معروض، فيقدر يتشال.
+      if (drop > i) drop = i;
+      break;
+    }
+    for (var i = 0; i < drop; i++) {
+      final message = _bySeq[keys[i]];
+      if (message != null) _bubbleKeys.remove(message.id);
+      _bySeq.remove(keys[i]);
+    }
+  }
+
+  void _handleRemoved() {
+    if (!mounted) return;
+    _toast('اتشلت من المجموعة دي.');
+    Navigator.of(context).maybePop();
+  }
+
+  List<ChatMessage> _visible() {
+    final now = WallClock.now();
+    final list = _bySeq.values
+        .where((m) => !m.isDeleted && !m.isExpiredAt(now))
+        .toList()
+      ..sort((a, b) => a.seq.compareTo(b.seq));
+    return list;
+  }
+
+  /// رسالة قصيرة فوق الكومبوزر.
+  ///
+  /// قبل كده كانت بتظهر في القاع (fixed) وبتغطي شريط الكتابة بالكامل —
+  /// على 360 كانت بتخفي المايك والحقل. دلوقتي floating وبهامش سفلي
+  /// بقدر ارتفاع الكومبوزر + 8، وعمرها 6 ثواني بدل 4، ومعاها «فهمت»
+  /// عشان المستخدم يقفلها بدل ما يستنى.
+  void _toast(String message, {String? actionLabel, VoidCallback? onAction}) {
+    if (!mounted) return;
+    final composerHeight = _composerKey.currentContext?.size?.height ?? 72;
+    showChatSnack(
+      context,
+      message,
+      bottomInset: composerHeight,
+      actionLabel: actionLabel ?? 'فهمت',
+      onAction: onAction,
+    );
+  }
+
+  Future<void> _loadOlder() async {
+    if (_loadingOlder || !_hasMore || _bySeq.isEmpty) return;
+    _loadingOlder = true;
+    try {
+      final oldestSeq = _bySeq.keys.reduce((a, b) => a < b ? a : b);
+      final older = await widget.repository.loadOlder(
+        chatId: widget.chat.id,
+        beforeSeq: oldestSeq,
+      );
+      if (!mounted) return;
+      setState(() {
+        if (older.isEmpty) _hasMore = false;
+        for (final m in older) {
+          _bySeq[m.seq] = m;
+        }
+        _trimHeld();
+      });
+    } catch (_) {
+      // نتجاهل: هيحاول تاني لما يوصل لفوق
+    } finally {
+      _loadingOlder = false;
+    }
+  }
+
+  /// لمحة الأصل اللي بتتحفظ مع الرد نفسه.
+  ///
+  /// الاقتباس بيرسم من الأصل لو موجود عند القارئ. لو الأصل خرج من
+  /// الرسايل المحمّلة (رد على رسالة قديمة) اللمحة دي هي اللي بتتعرض.
+  Map<String, dynamic>? _replyMetadata(String? replyTo) {
+    final target = _replyingTo;
+    if (replyTo == null || target == null || target.id != replyTo) return null;
+    final snapshot = ReplySnapshot.of(
+      target,
+      widget.chat.nameOf(target.senderId),
+    );
+    return <String, dynamic>{replySnapshotKey: snapshot.toJson()};
+  }
+
+  /// الزرار بيفضل في حالة إرسال لحد ما الرسالة تتأكد.
+  ///
+  /// من غير كده أول ما الرسالة تدخل الشاشة (والنص بيتفضى) الزرار بيرجع
+  /// مايك على طول، فضغطة تانية بتبدأ تسجيل صوت بالغلط بدل ما تبعت.
+  bool _sendingText = false;
+
+  /// أقصى وقت بنستناه لرد السيرفر قبل ما نعتبر الرسالة مستنية النت.
+  ///
+  /// من غيره لو الطلب علّق (شبكة بتقطع في النص، fetch معلّق في المتصفح)
+  /// الحارس بيفضل مقفول للأبد، وكل ضغطة بعده بترجع في صمت: لا فقاعة ولا
+  /// رسالة خطأ، والنص فاضل في الكومبوزر.
+  static const Duration _sendTimeout = Duration(seconds: 20); // design-lint: ok (شبكة)
+
+  Future<void> _send() async {
+    // الحارس للزرار بس (شكله). لو حاول يبعت وهو مشغول، الرسالة الجديدة
+    // لازم تروح — مش تختفي. الدوسة على الفاضي = مفيش نص، سيبها ترجع.
+    if (_sendingText && _input.text.trim().isEmpty) return;
+    setState(() => _sendingText = true);
+    try {
+      await _sendNow();
+    } finally {
+      if (mounted) setState(() => _sendingText = false);
+    }
+  }
+
+  Future<void> _sendNow() async {
+    final text = _input.text.trim();
+    if (text.isEmpty) return;
+
+    if (!widget.chat.canWrite) {
+      _toast('انت قارئ في المجموعة دي — مش مسموح تبعت رسايل.');
+      return;
+    }
+
+    final replyTo = _replyingTo?.id;
+    final replyMeta = _replyMetadata(replyTo);
+    final clientId = newClientMessageId();
+
+    // 1) تظهر على الشاشة في نفس اللحظة، من غير ما نستنى السيرفر.
+    final optimistic = ChatMessage(
+      id: 'local-$clientId',
+      chatId: widget.chat.id,
+      seq: _localSeq(),
+      senderId: widget.me.id,
+      content: text,
+      createdAt: DateTime.now(),
+      replyTo: replyTo,
+      metadata: replyMeta,
+      clientMsgId: clientId,
+      localStatus: MessageStatus.sending,
+    );
+    setState(() {
+      _fresh[optimistic.id] = Duration.zero;
+      _outgoing.insert(0, optimistic);
+      _input.clear();
+      _replyingTo = null;
+    });
+    _lastSavedDraft = '';
+    unawaited(_drafts.clear(widget.chat.id));
+    // التمرير لآخر رسالة بحركة 200ms بدل القفزة (صف ٨).
+    if (_scroll.hasClients) {
+      _scroll.animateTo(
+        0,
+        duration: context.motion.normal,
+        curve: context.motion.decelerateCurve,
+      );
+    }
+
+    try {
+      // مفيش نت من وجهة نظر المتصفح: مش بنستنى محاولة شبكة معروفة النتيجة،
+      // الرسالة بتروح الطابور على طول.
+      if (!NetworkStatus.instance.isOnline) {
+        await _queueOffline(clientId, text, optimistic, replyTo, replyMeta);
+        return;
+      }
+      final sent = await widget.repository
+          .sendMessage(
+            chatId: widget.chat.id,
+            senderId: widget.me.id,
+            text: text,
+            clientMsgId: clientId,
+            metadata: replyMeta,
+            replyTo: replyTo,
+          )
+          .timeout(_sendTimeout);
+      if (!mounted) return;
+      setState(() {
+        _outgoing.removeWhere((m) => m.clientMsgId == clientId);
+        if (sent != null) _bySeq[sent.seq] = sent;
+      });
+      if (sent != null) {
+        unawaited(PerfLog.record(
+          'send_ack',
+          DateTime.now().difference(optimistic.createdAt).inMilliseconds,
+        ));
+        unawaited(_refreshCeilings());
+        // بعد الإرسال بنسأل بس عن الردود اللي لسه ما شفناهاش: الردود
+        // القديمة مش بتتغيّر لأن الرسالة بترجع بردود فاضية.
+        unawaited(_loadReactions(onlyMissing: true));
+      }
+    } catch (e) {
+      if (!mounted) return;
+      if (e is TimeoutException || isOfflineError(e)) {
+        // مفيش نت (أو الطلب علّق): بتدخل الطابور وبتتبعت لوحدها. الحالة
+        // بتفضل "بتتبعت" مش "فشلت" — الفشل معناه إن حد لازم يتصرف.
+        await _queueOffline(clientId, text, optimistic, replyTo, replyMeta);
+        return;
+      }
+      // حد سرعة الإرسال: الرسالة مش فاشلة، بتستنى في الطابور وتتعاد
+      // لوحدها بعد المدة اللي السيرفر حددها.
+      final rateLimit = SendRateLimit.from(e);
+      if (rateLimit != null) {
+        final queued = await Outbox.instance.enqueue(OutboxItem(
+          clientMsgId: clientId,
+          chatId: widget.chat.id,
+          text: text,
+          createdAt: optimistic.createdAt,
+          replyTo: replyTo,
+        ));
+        if (!mounted) return;
+        if (queued) {
+          await Outbox.instance.postpone(
+            clientId,
+            attempts: 0,
+            nextAttemptAt: DateTime.now().add(rateLimit.retryAfter),
+          );
+          if (!mounted) return;
+          setState(() => _outboxCount = _outboxCount + 1);
+          _toast(rateLimit.message);
+          return;
+        }
+      }
+      // خطأ حقيقي (صلاحيات، محادثة اتشالت): الرسالة بتفضل ظاهرة بزر
+      // إعادة محاولة بدل ما تختفي.
+      //
+      // وبتتحفظ في الطابور كـfailed كمان: الفقاعة لوحدها في الذاكرة كانت
+      // بتختفي مع أول قفل للتطبيق، والمستخدم فاكر إنه بعت أو إن كلامه ضاع.
+      // الفقاعة بتتعلّم فاشلة على طول (الشاشة مش بتستنى القرص)، والحفظ
+      // في الطابور بيكمّل في الخلفية.
+      setState(() => _markOutgoing(clientId, MessageStatus.failed));
+      _toast(AuthService.arabicError(e));
+      unawaited(
+        _persistFailedSend(clientId, text, optimistic, replyTo, replyMeta),
+      );
+    }
+  }
+
+  /// بتحط رسالة نصية في الطابور لما النت يكون قاطع (أو الطلب علّق).
+  ///
+  /// الرسالة بتفضل في الطابور على الجهاز (ملف على الموبايل، localStorage
+  /// في المتصفح) وتتبعت لوحدها لما النت يرجع — مش بتضيع مع reload.
+  Future<void> _queueOffline(
+    String clientId,
+    String text,
+    ChatMessage optimistic,
+    String? replyTo,
+    Map<String, dynamic>? replyMeta,
+  ) async {
+    final queued = await Outbox.instance.enqueue(OutboxItem(
+      clientMsgId: clientId,
+      chatId: widget.chat.id,
+      text: text,
+      createdAt: optimistic.createdAt,
+      replyTo: replyTo,
+      metadata: replyMeta,
+    ));
+    if (!mounted) return;
+    if (!queued) {
+      // الطابور مليان أو مش قادرين نحفظ على الجهاز: منقولش "هتتبعت"
+      // وهي مش محفوظة أصلًا.
+      setState(() => _markOutgoing(clientId, MessageStatus.failed));
+      _toast(Outbox.instance.lastWriteError != null
+          ? 'مش قادر أحفظ الرسالة على الجهاز — المساحة خلصت؟'
+          : 'الطابور مليان — امسح شوية رسايل مستنية وجرّب تاني');
+      return;
+    }
+    setState(() => _outboxCount = _outboxCount + 1);
+    _syncOutboxRetryTimer();
+    // الأعداد من الطابور نفسه: ممكن العنصر كان في الطابور كـfailed
+    // واتشال وأتضاف تاني، فالعدّاد اليدوي بيبقى غلط.
+    final pending = await Outbox.instance.forChat(widget.chat.id);
+    if (mounted) {
+      setState(() {
+        _outboxCount = pending.where((e) => !e.failed).length;
+        _outboxFailed = pending.where((e) => e.failed).length;
+      });
+    }
+    _toast('مفيش نت — الرسالة هتتبعت لوحدها لما يرجع');
+  }
+
+  /// بتحفظ رسالة فشلت فشل حقيقي (مش شبكة) في الطابور كـfailed.
+  ///
+  /// من غير كده الفقاعة كانت بتعيش في الذاكرة بس: المستخدم يقفل التطبيق
+  /// وتختفي، ويحسب إنها اتبعتت. في الطابور بتفضل ظاهرة بزر «حاول تاني»
+  /// لحد ما يقرر، ومش بتتبعت لوحدها (الطابور بيتخطى الـfailed).
+  Future<void> _persistFailedSend(
+    String clientId,
+    String text,
+    ChatMessage optimistic,
+    String? replyTo,
+    Map<String, dynamic>? replyMeta,
+  ) async {
+    try {
+      final queued = await Outbox.instance.enqueue(OutboxItem(
+        clientMsgId: clientId,
+        chatId: widget.chat.id,
+        text: text,
+        createdAt: optimistic.createdAt,
+        type: optimistic.type,
+        replyTo: replyTo,
+        metadata: replyMeta,
+      ));
+      // الطابور مليان: الفقاعة بتفضل في الذاكرة بس — أحسن من إننا نقول
+      // للمستخدم إنها محفوظة وهي مش.
+      if (!queued) return;
+      await Outbox.instance.fail(clientId, rejections: Outbox.maxRejections);
+    } catch (_) {
+      // الطابور مش متاح: أسوأ حالة إن الفقاعة تعيش لحد ما الشات يتقفل.
+    }
+  }
+
+  /// قائمة الرسالة اللي لسه على الجهاز (فشلت أو مستنية النت).
+  ///
+  /// الرسالة الفاشلة بقيت محفوظة، فلازم يبقى فيه طريقة يشيلها بيها
+  /// المستخدم — وإلا فقاعة فاشلة تفضل في الشات للأبد ومفيش غير
+  /// «حاول تاني».
+  Future<void> _localMessageMenu(ChatMessage message) async {
+    final clientId = message.clientMsgId;
+    if (clientId == null) return;
+    final action = await showAppSheet<String>(
+      context: context,
+      // ١٤ بند: على شاشة قصيرة «حذف» كان بيتقطع من تحت. المسافة السفلية
+      // الآمنة بتخلي آخر بند بعيد عن حرف الشاشة.
+      scrollBody: true,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.refresh_rounded),
+              title: const Text('حاول تاني'),
+              onTap: () => Navigator.of(sheetContext).pop('retry'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.delete_outline_rounded),
+              title: const Text('شيل الرسالة'),
+              onTap: () => Navigator.of(sheetContext).pop('remove'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (action == 'retry') {
+      await _retryOutgoing(message);
+    } else if (action == 'remove') {
+      await _dismissLocalMessage(message);
+    }
+  }
+
+  /// شيل رسالة لسه على الجهاز (فشلت ومش هتتبعت).
+  Future<void> _dismissLocalMessage(ChatMessage message) async {
+    final clientId = message.clientMsgId;
+    if (clientId == null) return;
+    final ok = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('شيل الرسالة؟'),
+        content: const Text('الرسالة دي ما اتبعتتش. لو شلتها هتختفي ومش هتتبعت.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('لا'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('شيل'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await Outbox.instance.remove(clientId).catchError((Object _) {});
+    if (!mounted) return;
+    // العدّادات بتتقرا من الطابور نفسه: من غير كده شريط «رسايل فشلت»
+    // بيفضل ظاهر بعد ما المستخدم يشيل آخر رسالة.
+    final remaining = await Outbox.instance.forChat(widget.chat.id);
+    if (!mounted) return;
+    setState(() {
+      _outgoing.removeWhere((m) => m.clientMsgId == clientId);
+      _outboxCount = remaining.where((e) => !e.failed).length;
+      _outboxFailed = remaining.where((e) => e.failed).length;
+    });
+    _syncOutboxRetryTimer();
+  }
+
+  /// بيشغّل/بيقفل مؤقت المحاولة حسب وجود رسايل مستنية.
+  void _syncOutboxRetryTimer() {
+    final need = _outboxCount > 0 || _outboxFailed > 0;
+    if (need && _outboxRetry == null) {
+      _outboxRetry = Timer.periodic(const Duration(seconds: 10), (_) { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+        unawaited(_flushOutbox());
+      });
+    } else if (!need && _outboxRetry != null) {
+      _outboxRetry!.cancel();
+      _outboxRetry = null;
+    }
+  }
+
+  /// إعادة محاولة رسالة فشلت — بنفس الـ client_msg_id عشان ما تتكررش.
+  Future<void> _retryOutgoing(ChatMessage message) async {
+    final clientId = message.clientMsgId;
+    if (clientId == null) return;
+    if (message.id.startsWith('lost-')) {
+      // مفيش ملف نبعته: الدوس معناه "شيلها من قدامي".
+      unawaited(Outbox.instance.remove(clientId).catchError((Object _) {}));
+      setState(() => _outgoing.removeWhere((m) => m.id == message.id));
+      return;
+    }
+    setState(() => _markOutgoing(clientId, MessageStatus.sending));
+    // بنشيلها من الطابور قبل المحاولة عشان لو رجعت للطابور تبقى نسخة
+    // نضيفة (مش `failed` — العنصر المرفوض مش بيتحاول لوحده).
+    unawaited(Outbox.instance.remove(clientId).catchError((Object _) {}));
+
+    try {
+      // مهلة: من غيرها الطلب على سوكت نص مفتوح بيفضل معلّق، والرسالة
+      // بتفضل "بتتبعت" للأبد.
+      final sent = await widget.repository
+          .sendMessage(
+            chatId: widget.chat.id,
+            senderId: widget.me.id,
+            text: message.content,
+            clientMsgId: clientId,
+            type: message.type,
+            metadata: message.metadata,
+            replyTo: message.replyTo,
+          )
+          .timeout(_sendTimeout);
+      if (!mounted) return;
+      setState(() {
+        _outgoing.removeWhere((m) => m.clientMsgId == clientId);
+        if (sent != null) _bySeq[sent.seq] = sent;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      if (e is TimeoutException || isOfflineError(e)) {
+        // الشبكة قطعت في نص المحاولة: ترجع للطابور زي أي رسالة مستنية،
+        // مش "فشلت" — الفشل معناه إن حد لازم يتصرف.
+        await _queueOffline(
+          clientId,
+          message.content,
+          message,
+          message.replyTo,
+          message.metadata,
+        );
+        return;
+      }
+      final rateLimit = SendRateLimit.from(e);
+      if (rateLimit != null) {
+        // بترجع للطابور بتأجيل، مش "فشلت".
+        await Outbox.instance.enqueue(OutboxItem(
+          clientMsgId: clientId,
+          chatId: widget.chat.id,
+          text: message.content,
+          createdAt: message.createdAt,
+          type: message.type,
+          replyTo: message.replyTo,
+          metadata: message.metadata,
+        ));
+        if (!mounted) return;
+        await Outbox.instance.postpone(
+          clientId,
+          attempts: 0,
+          nextAttemptAt: DateTime.now().add(rateLimit.retryAfter),
+        );
+        if (!mounted) return;
+        setState(() {
+          _markOutgoing(clientId, MessageStatus.sending);
+          _outboxCount = _outboxCount + 1;
+        });
+        _toast(rateLimit.message);
+        return;
+      }
+      setState(() => _markOutgoing(clientId, MessageStatus.failed));
+      _toast(AuthService.arabicError(e));
+      // نفس اللي بيحصل في الإرسال الأول: الفشل بيتحفظ عشان ما يضيعش
+      // مع قفل التطبيق.
+      unawaited(_persistFailedSend(
+        clientId,
+        message.content,
+        message,
+        message.replyTo,
+        message.metadata,
+      ));
+    }
+  }
+
+
+
+  Future<void> _editMessage(ChatMessage message) async {
+    final result = await showAppDialog<String>(
+      context: context,
+      builder: (_) => _EditMessageDialog(initialText: message.content),
+    );
+
+    if (result == null || result.isEmpty || result == message.content) return;
+    try {
+      await widget.repository.editMessage(
+        chatId: widget.chat.id,
+        messageId: message.id,
+        text: result,
+      );
+      // نحدّث الشاشة فورًا بدل ما نستنى إشارة الـ realtime
+      if (mounted) {
+        setState(() {
+          _bySeq[message.seq] = message.copyWith(
+            content: result,
+            editedAt: DateTime.now(),
+          );
+        });
+      }
+    } on PostgrestException catch (e) {
+      // أخطاء الداتابيز بتتقال زي ما هي — أشهرها إن الرسالة اتحذفت
+      // وانت مش واصل، والتعديل ساعتها مستحيل ينجح.
+      _toast(AuthService.arabicError(e));
+    } catch (_) {
+      // النت قطع: التعديل بيتحفظ في الطابور وبيتحاول تاني بدل ما يضيع
+      final queued = await Outbox.instance.enqueue(OutboxItem(
+        clientMsgId:
+            'edit-${message.id}-${DateTime.now().millisecondsSinceEpoch}',
+        chatId: widget.chat.id,
+        text: result,
+        createdAt: DateTime.now(),
+        kind: 'edit',
+        messageId: message.id,
+      ));
+      if (!mounted) return;
+      if (!queued) {
+        _toast(Outbox.instance.lastWriteError != null
+            ? 'مش قادر أحفظ التعديل على الجهاز — المساحة خلصت؟'
+            : 'الطابور مليان — التعديل ما اتحفظش، جرّب تاني');
+        return;
+      }
+      setState(() {
+        _bySeq[message.seq] = message.copyWith(
+          content: result,
+          editedAt: DateTime.now(),
+        );
+        _outboxCount = _outboxCount + 1;
+      });
+      _toast('مفيش نت — التعديل هيتحفظ ويتبعت لما يرجع');
+    }
+  }
+
+  /// تحويل رسالة (نص أو ميديا) لمحادثة واحدة أو أكتر.
+  ///
+  /// الميديا مش بتترفع تاني: نفس مسار التخزين بيتحفظ في الرسالة الجديدة،
+  /// فالملف واحد على السيرفر مهما اتحوّل لناس كتير. العلامة `forwarded`
+  /// في الـ metadata هي اللي بتخلي الفقاعة تقول «تم التحويل».
+  Future<void> _forwardMessage(ChatMessage message) async {
+    List<ChatSummary> chats;
+    try {
+      chats = await widget.repository.loadChats(limit: 200);
+    } catch (e) {
+      if (mounted) _toast(AuthService.arabicError(e));
+      return;
+    }
+    chats = chats.where((c) => c.id != widget.chat.id && c.canWrite).toList();
+    if (!mounted) return;
+    if (chats.isEmpty) {
+      _toast('مفيش محادثة تانية تحوّلها');
+      return;
+    }
+
+    final targets = await showForwardPicker(
+      context,
+      chats: chats,
+      meId: widget.me.id,
+    );
+    if (targets == null || targets.isEmpty) return;
+
+    // الميتاداتا كلها زي ما هي (path/name/mime/size/thumb) + علامة التحويل.
+    final metadata = <String, dynamic>{
+      ...?message.metadata,
+      'forwarded': true,
+    };
+    final type = message.type == 'system' ? 'text' : message.type;
+    var sent = 0;
+    var failed = 0;
+    for (final chatId in targets) {
+      try {
+        await widget.repository.sendMessage(
+          chatId: chatId,
+          senderId: widget.me.id,
+          text: message.content,
+          type: type,
+          metadata: metadata,
+        );
+        sent++;
+      } catch (_) {
+        failed++;
+      }
+    }
+    if (!mounted) return;
+    if (failed == 0) {
+      _toast(sent == 1 ? 'اتحوّلت' : 'اتحوّلت لـ$sent محادثة');
+    } else if (sent == 0) {
+      _toast('التحويل فشل — جرّب تاني');
+    } else {
+      _toast('اتحوّلت لـ$sent وفشلت في $failed');
+    }
+  }
+
+  /// الرسايل اللي بتتشال دلوقتي: بتفضل في القايمة لحد ما طيّها يخلص.
+  final Set<String> _collapsing = <String>{};
+
+  /// رسايل وصلت دلوقتي (إرسال أو realtime): بتدخل بحركة، والقديمة لأ.
+  /// القيمة = تأخير الحركة (لتدرّج أول دفعة رسايل لما الشات يفتح).
+  final Map<String, Duration> _fresh = <String, Duration>{};
+
+  /// آخر رسالة اترد عليها: شريط الرد بيفضل يعرضها وهو بينطوي.
+  ChatMessage? _lastReplyTarget;
+
+  /// عدد الفقاعات اللي بتدخل بتدرّج أول ما الشات يفتح.
+  static const int _staggerCount = 6;
+
+  Future<void> _deleteMessage(ChatMessage message) async {
+    final ok = await showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('حذف الرسالة؟'),
+        content: const Text('هتتشال من عند الكل.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('لا'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('احذف'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      await widget.repository.deleteMessage(
+        chatId: widget.chat.id,
+        messageId: message.id,
+      );
+      if (!mounted) return;
+      // بنطويها الأول (200ms) وبعدين بنشيلها، بدل ما تختفي في فريم واحد
+      // والصفوف اللي تحتها تنط لفوق.
+      setState(() => _collapsing.add(message.id));
+      final settle = context.motion.normal;
+      await Future<void>.delayed(settle);
+      if (!mounted) return;
+      setState(() {
+        _collapsing.remove(message.id);
+        _bySeq.remove(message.seq);
+      });
+    } catch (e) {
+      _toast(AuthService.arabicError(e));
+    }
+  }
+
+  /// شريط الإيموجي السريع — أول حاجة في قائمة الدوس المطول.
+  ///
+  /// التفاعل هو أكتر حاجة بتتعمل على رسالة، فمكانه فوق: دوسة مطولة +
+  /// دوسة واحدة، من غير سحب القائمة ولا تدوير.
+  Widget _quickReactionBar(ChatMessage message, BuildContext sheetContext) {
+    final mine = _reactions[message.id]?.mine;
+    return Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: context.spacing.sm,
+        vertical: Space.u6,
+      ),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: context.colors.border)),
+      ),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+        children: _reactionEmojis.map((emoji) {
+          final selected = mine == emoji;
+          return InkWell(
+            onTap: () {
+              Navigator.of(sheetContext).pop();
+              unawaited(_react(message, emoji));
+            },
+            customBorder: const CircleBorder(),
+            child: Container(
+              padding: EdgeInsets.all(context.spacing.sm),
+              decoration: BoxDecoration(
+                color: selected
+                    ? context.colors.selectedRowBg
+                    : Colors.transparent,
+                shape: BoxShape.circle,
+              ),
+              child: Text(emoji, style: const TextStyle(fontSize: 24)), // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+
+  /// مين عمل التفاعل — بيتفتح بالدوس المطول على شريط التفاعل تحت
+  /// الفقاعة. الدوس العادي بيسيب/يحط تفاعلي زي ما هو.
+  void _showReactors(ChatMessage message, String emoji) {
+    final summary = _reactions[message.id];
+    if (summary == null || summary.counts.isEmpty) return;
+
+    final ordered = summary.counts.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+
+    showAppSheet<void>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SizedBox(height: context.spacing.sm),
+              for (final entry in ordered)
+                Padding(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: context.spacing.lg,
+                    vertical: context.spacing.sm,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Text(entry.key, style: const TextStyle(fontSize: 20)), // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+                          SizedBox(width: context.spacing.sm),
+                          Text('${entry.value}', style: context.typography.button),
+                          if (summary.mine == entry.key) ...[
+                            const SizedBox(width: Space.u6),
+                            Text('(انت)', style: context.typography.meta),
+                          ],
+                        ],
+                      ),
+                      SizedBox(height: context.spacing.xs),
+                      for (final uid in summary.reactorsFor(entry.key))
+                        Padding(
+                          padding: const EdgeInsets.only(top: Space.u2),
+                          child: Text(
+                            uid == widget.me.id
+                                ? 'انت'
+                                : widget.chat.nameOf(uid),
+                            style: context.typography.body,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              SizedBox(height: context.spacing.sm),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openMessageMenu(ChatMessage message) {
+    // رسايل النظام (إضافة عضو، خروج، تغيير دور، مكالمة) مالهاش قائمة رسالة:
+    // مفيش رد عليها ولا تحويل ولا حذف — نفس سلوك واتساب. القائمة كانت
+    // بتظهر عليها زي أي رسالة عادية.
+    if (message.type == 'system') return;
+
+    final mine = message.senderId == widget.me.id;
+
+    showAppSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) => SafeArea(
+        // القائمة بقت أطول بعد ردود الفعل — لازم تتسحب، وإلا بتفيض
+        // على الشاشات الصغيرة أو لما حجم الخط يكبر.
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (!message.isDeleted) _quickReactionBar(message, sheetContext),
+              ListTile(
+                leading: const Icon(Icons.checklist_rounded),
+                title: const Text('تحديد رسايل'),
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  setState(() {
+                    _selection.clear();
+                    _selection.add(message.id);
+                  });
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.reply_outlined, textDirection: TextDirection.rtl),
+                title: const Text('رد على الرسالة'),
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  setState(() => _replyingTo = message);
+                },
+              ),
+              if (!message.isDeleted && _canPin)
+                ListTile(
+                  leading: Icon(
+                    _pinned.any((m) => m.id == message.id)
+                        ? Icons.push_pin
+                        : Icons.push_pin_outlined,
+                  ),
+                  title: Text(
+                    _pinned.any((m) => m.id == message.id)
+                        ? 'شيل التثبيت'
+                        : 'ثبّت الرسالة',
+                  ),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    unawaited(_togglePin(message));
+                  },
+                ),
+              if (!message.isDeleted && message.content.trim().isNotEmpty)
+                ListTile(
+                  leading: const Icon(Icons.copy_all_outlined),
+                  title: const Text('انسخ النص'),
+                  onTap: () async {
+                    Navigator.of(sheetContext).pop();
+                    await Clipboard.setData(
+                        ClipboardData(text: message.content));
+                    _toast('اتنسخ');
+                  },
+                ),
+              // مشاركة النص/اللينك بره التطبيق: قبل كده كان قدام المستخدم
+              // نسخ وبس، فكان لازم ينسخ ويروح للتطبيق التاني بنفسه.
+              if (!message.isDeleted && message.content.trim().isNotEmpty)
+                ListTile(
+                  leading: const Icon(Icons.ios_share_rounded),
+                  title: const Text('مشاركة'),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    unawaited(_shareMessage(message));
+                  },
+                ),
+              if (!message.isDeleted)
+                ListTile(
+                  leading: Icon(
+                    _starred.contains(message.id)
+                        ? Icons.star
+                        : Icons.star_border,
+                  ),
+                  title: Text(
+                    _starred.contains(message.id)
+                        ? 'شيلها من المحفوظات'
+                        : 'احفظ الرسالة',
+                  ),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    _toggleStar(message);
+                  },
+                ),
+              if (!message.isDeleted)
+                ListTile(
+                  leading: const Icon(Icons.forward_outlined),
+                  title: const Text('تحويل'),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    _forwardMessage(message);
+                  },
+                ),
+              if (mine)
+                ListTile(
+                  leading: const Icon(Icons.edit_outlined),
+                  title: const Text('تعديل'),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    _editMessage(message);
+                  },
+                ),
+              if (mine || widget.chat.isAdmin)
+                ListTile(
+                  leading: Icon(
+                    Icons.delete_outline,
+                    color: context.colors.danger,
+                  ),
+                  title: const Text('حذف'),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    _deleteMessage(message);
+                  },
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+
+
+
+  /// الساعة من `Ar` — مصدر واحد للأرقام العربية-الهندية في التطبيق كله.
+  String _clock(DateTime at) => Ar.clock(at);
+
+  String _humanSize(int bytes) {
+    if (bytes <= 0) return '';
+    if (bytes < 1024) return '${Ar.number(bytes)} بايت';
+    if (bytes < 1024 * 1024) {
+      return '${Ar.digits((bytes / 1024).toStringAsFixed(0))} ك.ب';
+    }
+    return '${Ar.digits((bytes / (1024 * 1024)).toStringAsFixed(1))} م.ب';
+  }
+
+  ChatMessage? _byId(String id) {
+    for (final m in _bySeq.values) {
+      if (m.id == id) return m;
+    }
+    return null;
+  }
+
+  Future<String?> _urlFor(ChatMessage message) async {
+    final path = message.attachmentPath;
+    if (path == null) return null;
+
+    final cached = _signedUrls[message.id];
+    final now = DateTime.now();
+    if (cached != null && cached.url != null && cached.expiresAt.isAfter(now)) {
+      return cached.url;
+    }
+
+    final url = await MediaService.instance.signedUrl(path);
+    _signedUrls[message.id] = _SignedMedia(
+      url: url,
+      expiresAt: now.add(const Duration(minutes: 55)), // design-lint: ok (مؤقت أو مهلة، مش حركة)
+    );
+    return url;
+  }
+
+  /// مشاركة نص الرسالة (أو اللينك اللي جواها) لتطبيق تاني عبر شيت النظام.
+  Future<void> _shareMessage(ChatMessage message) async {
+    final text = message.content.trim();
+    if (text.isEmpty) return;
+    final ok = await media_io.shareText(text);
+    if (!mounted || ok) return;
+    _toast('مش قادر أشارك — انسخ النص وانشره');
+  }
+
+  Future<void> _openUrl(String url) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return;
+    try {
+      if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+        _toast('مش قادر أفتح الملف');
+      }
+    } catch (_) {
+      _toast('مش قادر أفتح الملف');
+    }
+  }
+
+  /// كارت الاقتباس: عمود أخضر مستقيم بعرض 3.5 بكامل الارتفاع على اليمين،
+  /// مقصوص بـ ClipRRect عشان مايلفّش حول الزوايا، والاسم فوق والنص سطر
+  /// واحد بيتقصّر بـ «…».
+  Widget _replyQuote(ChatMessage message) {
+    final c = AppChatColors.of(context);
+    final mine = message.senderId == widget.me.id;
+    final original = _byId(message.replyTo ?? '');
+    // الأصل مش محمّل (رد على رسالة قديمة) — بنستخدم اللمحة اللي اتحفظت
+    // مع الرد وقت الإرسال.
+    final snapshot =
+        original == null ? ReplySnapshot.fromMetadata(message.metadata) : null;
+
+    final String name;
+    final String text;
+    if (original != null) {
+      name = widget.chat.nameOf(original.senderId);
+      text = ReplySnapshot.previewOf(original);
+    } else if (snapshot != null) {
+      name = snapshot.senderName.isEmpty ? 'رسالة' : snapshot.senderName;
+      text = snapshot.preview.isEmpty ? 'رسالة' : snapshot.preview;
+    } else {
+      name = 'رسالة';
+      text = 'رسالة مش موجودة';
+    }
+
+    return GestureDetector(
+      onTap: () {
+        final ctx = _bubbleKeys[message.replyTo]?.currentContext;
+        if (ctx == null) {
+          unawaited(_jumpToSeq(messageId: message.replyTo));
+          return;
+        }
+        Scrollable.ensureVisible(
+          ctx,
+          duration: context.motion.normal,
+          alignment: 0.3,
+        );
+      },
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: Space.u6),
+        child: ClipRRect(
+          // استدارة 4 زي واتساب، والبلوك نفسه على 4dp من حرف الفقاعة
+          // (شوف حشوة الفقاعة في _bubble).
+          borderRadius: BorderRadius.circular(Radii.r10),
+          child: ColoredBox(
+            color: mine ? c.quoteOutBg : c.quoteInBg,
+            child: IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  // الشريط جوه الصبغة نفسها وبحشوة حواليه، فمش بيلمس
+                  // الحواف المستديرة ولا بيبان كبسولة بره البلوك.
+                  Padding(
+                    padding: const EdgeInsetsDirectional.only(
+                      start: Space.u6,
+                      top: Space.u3,
+                      bottom: Space.u3,
+                    ),
+                    child: Container(
+                      width: Space.u4 + 0.6,
+                      decoration: BoxDecoration(
+                        color: mine ? c.quoteOutBar : c.quoteInBar,
+                        borderRadius: BorderRadius.circular(Radii.r2),
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: Padding(
+                      // نفس حشوة البداية للاسم والنص: النص مش لازق في
+                      // الشريط.
+                      padding: const EdgeInsetsDirectional.fromSTEB(
+                        Space.u8,
+                        Space.u6,
+                        Space.u10,
+                        Space.u8,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Text(
+                            name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: ChatTypography.quoteSenderSize, // design-lint: ok
+                              fontWeight: FontWeight.w600,
+                              height: 1.2,
+                              color: mine ? c.quoteOutSender : c.quoteInSender,
+                            ),
+                          ),
+                          const SizedBox(height: Space.u2),
+                          Text(
+                            text,
+                            maxLines: 1,
+                            softWrap: false,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: ChatTypography.quoteBodySize, // design-lint: ok
+                              height: 1.3,
+                              color: mine ? c.quoteOutBody : c.quoteInBody,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// مرفق اتشال من التخزين  /// مرفق اتشال من التخزين: بديل هادي بدل صورة مكسورة أو حلقة تحميل
+  /// بتلف للأبد.
+  Widget _expiredMedia(String label, IconData icon) {
+    return Container(
+      width: 220,
+      padding: EdgeInsets.symmetric(
+        horizontal: context.spacing.md,
+        vertical: context.spacing.md,
+      ),
+      decoration: BoxDecoration(
+        color: context.colors.card,
+        borderRadius: BorderRadius.circular(context.radii.lg),
+        border: Border.all(color: context.colors.border),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(icon, size: 18, color: context.colors.textSecondary),
+          SizedBox(width: context.spacing.sm),
+          Flexible(
+            child: Text(
+              label,
+              style: context.typography.meta.copyWith(color: context.colors.textSecondary),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+
+  /// «٢٨١ ك.ب بدل ٤.٦ م.ب · وفّرت ٩٤٪» — من الحجمين المحفوظين مع الرسالة.
+  ///
+  /// السطر بيظهر بس لما التوفير يعدّي ٥٠٪ (انظر [imageSizeNote])، وبخط
+  /// رمادي صغير. سطر تحت كل صورة بيبقى زحمة، فالرسالة اللي التوفير فيها
+  /// عادي بتبان زي أي صورة.
+  Widget? _imageSizeNote(ChatMessage message, {required bool mine}) {
+    if (!message.isImage) return null;
+    final meta = message.metadata;
+    final size = (meta?['size'] as num?)?.toInt() ?? 0;
+    final original = (meta?['original_size'] as num?)?.toInt() ?? 0;
+    final text = imageSizeNote(size: size, originalSize: original);
+    if (text == null) return null;
+    final c = AppChatColors.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: Space.u2),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: ChatTypography.timeSize, // design-lint: ok
+          color: c.secondaryText,
+        ),
+      ),
+    );
+  }
+
+  Widget _imageBubble(ChatMessage message) {
+    if (message.mediaExpired) {
+      return _expiredMedia(
+        'الصورة دي اتشالت لتوفير المساحة — الرسالة لسه موجودة',
+        Icons.image_not_supported_outlined,
+      );
+    }
+    // مقاس الصندوق من الميتاداتا: الفقاعة بتحجز ارتفاعها الحقيقي من أول
+    // فريم، فالصورة ما بتزقّش اللي تحتها لما تتحمّل (كانت 35px فاضية
+    // وبعدين قفزة ~1100px على شات طويل).
+    final box = _imageBox(message);
+    final path = message.attachmentPath;
+    if (path != null && box.height == null) {
+      // ميتاداتا ناقصة: بنسيب الصورة تاخد مقاسها الحقيقي (بسقف 262) بدل ما
+      // نحشرها في صندوق 4:3 وتسيب فراغ حواليها — مربعة 64×64 كانت بتترسم
+      // 196 جوه صندوق 262.
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(Radii.r10),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 262),
+          child: CachedMediaImage(
+            path: path,
+            fit: BoxFit.contain,
+            onTap: () => unawaited(_showImage(path)),
+            placeholder: const SizedBox(
+              width: 200,
+              height: 150,
+              child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+            ),
+            errorWidget: const SizedBox(
+              width: 120,
+              height: 90,
+              child: Center(child: Icon(Icons.broken_image_outlined)),
+            ),
+          ),
+        ),
+      );
+    }
+    if (path == null) {
+      return SizedBox(
+        width: box.width,
+        height: box.height,
+        child: const Center(child: Icon(Icons.broken_image_outlined)),
+      );
+    }
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(Radii.r10),
+      child: CachedMediaImage(
+        path: path,
+        width: box.width,
+        height: box.height,
+        fit: box.fit,
+        onTap: () => unawaited(_showImage(path)),
+        placeholder: SizedBox(
+          width: box.width,
+          height: box.height,
+          child: const Center(child: CircularProgressIndicator(strokeWidth: 2)),
+        ),
+        errorWidget: SizedBox(
+          width: box.width,
+          height: box.height,
+          child: const Center(child: Icon(Icons.broken_image_outlined)),
+        ),
+      ),
+    );
+  }
+
+  /// مقاس فقاعة الصورة + طريقة الرسم.
+  ///
+  /// - العرض = عرض الصورة الفعلي بسقف 262 (فقاعة 262 لجواها صورة 220 كانت
+  ///   بتسيب شريط فاضي 42px على الجنب).
+  /// - الارتفاع من نسبة الصورة: العرض ÷ النسبة. صورة 1400×500 على 262
+  ///   تطلع 94px، مش 165 مقصوصة.
+  /// - القص مسموح في حالة واحدة: صورة طويلة تعدّي سقف 320 — دي بتتقص
+  ///   عند 320 بـcover.
+  /// - ميتاداتا ناقصة (رسالة قديمة): 4:3 وcontain — بنعرض الصورة كاملة
+  ///   بدل ما نقصّها وإحنا مش عارفين نسبتها.
+  ({double width, double? height, BoxFit fit}) _imageBox(ChatMessage message) {
+    const maxWidth = 262.0;
+    const maxHeight = 320.0;
+    final w = (message.metadata?['width'] as num?)?.toDouble();
+    final h = (message.metadata?['height'] as num?)?.toDouble();
+    final known = w != null && h != null && w > 0 && h > 0;
+
+    if (!known) {
+      // ميتاداتا ناقصة (رسالة قديمة): من غير ارتفاع محجوز. الصندوق بيسيب
+      // الصورة تاخد نسبتها الحقيقية بدل ما نحشرها في 4:3 وتسيب فراغ
+      // حواليها (مربعة 64×64 كانت بتترسم 196 جوه صندوق 262).
+      return (width: maxWidth, height: null, fit: BoxFit.contain);
+    }
+    // بدون حد أدنى كبير: صورة 64×64 بتترسم 64 والفقاعة بتحضنها.
+    final boxWidth = w.clamp(64.0, maxWidth);
+    final raw = boxWidth * (h / w);
+    if (raw > maxHeight) {
+      return (width: boxWidth, height: maxHeight, fit: BoxFit.cover);
+    }
+    return (width: boxWidth, height: raw, fit: BoxFit.contain);
+  }
+
+  /// ملصق: من غير فقاعة زي واتساب، وحجم ثابت.
+  ///
+  /// الملف بيتنزّل من مساره (مش من لينك محفوظ)، فملصق من باكت مش مثبت
+  /// عند المستقبل لسه بيظهر — السياسة على bucket stickers بتسمح لأي
+  /// مستخدم مسجل بالقراءة.
+  Widget _stickerBubble(ChatMessage message) {
+    if (message.mediaExpired) {
+      return _expiredMedia('الملصق ده اتشال', Icons.emoji_emotions_outlined);
+    }
+    final path = message.attachmentPath;
+    if (path == null || path.isEmpty) {
+      return _expiredMedia('ملصق مش متاح', Icons.emoji_emotions_outlined);
+    }
+    // مقاس ثابت + RepaintBoundary: السكرول مش بيعيد رسم الملصق،
+    // وفك الترميز بحجم العرض مش بحجم الصورة الأصلي.
+    final width = (message.metadata?['width'] as num?)?.toDouble();
+    final height = (message.metadata?['height'] as num?)?.toDouble();
+    final boxWidth =
+        width != null && width > 0 ? width.clamp(96.0, 160.0) : 132.0;
+    final boxHeight =
+        height != null && height > 0 ? height.clamp(96.0, 160.0) : 132.0;
+    return Padding(
+      padding: EdgeInsets.symmetric(vertical: context.spacing.xs),
+      child: RepaintBoundary(
+        child: SizedBox(
+          width: boxWidth,
+          height: boxHeight,
+          child: path.startsWith('assets/')
+              ? Image.asset(
+                  path,
+                  width: boxWidth,
+                  height: boxHeight,
+                  fit: BoxFit.contain,
+                )
+              : CachedMediaImage(
+                  path: path,
+                  bucket: MediaCache.stickerBucket,
+                  width: boxWidth,
+                  height: boxHeight,
+                  fit: BoxFit.contain,
+                  placeholder: const SizedBox(
+                    height: 132,
+                    width: 132,
+                    child: Center(
+                      child: SizedBox(
+                        height: 18,
+                        width: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    ),
+                  ),
+                  errorWidget: _expiredMedia(
+                      'ملصق مش متاح', Icons.emoji_emotions_outlined),
+                ),
+        ),
+      ),
+    );
+  }
+
+  /// عارض الصور: كل صور المحادثة في تمرير واحد، مع عدّاد واسم المرسل
+  /// وحفظ/مشاركة.
+  Future<void> _showImage(String path) async {
+    final images = _visible()
+        .where((m) => m.isImage && (m.attachmentPath ?? '').isNotEmpty)
+        .toList();
+    final items = <MediaViewerItem>[
+      for (final m in images)
+        MediaViewerItem(
+          path: m.attachmentPath!,
+          senderName: m.senderId == widget.me.id
+              ? 'انت'
+              : widget.chat.nameOf(m.senderId),
+          width: (m.metadata?['width'] as num?)?.toDouble(),
+          height: (m.metadata?['height'] as num?)?.toDouble(),
+        ),
+    ];
+    if (items.isEmpty) return;
+    final index = items.indexWhere((i) => i.path == path).clamp(0, items.length - 1);
+    await Navigator.of(context).push(
+      PageRouteBuilder<void>(
+        opaque: false,
+        // الحاجز شفاف والعارض هو اللي بيرسم الكانفس الغامق: كده لما
+        // الصورة تتسحب لتحت الكانفس يبهت ويبان الشات اللي ورا (صف ٣١).
+        barrierColor: Colors.transparent,
+        pageBuilder: (_, __, ___) => MediaViewer(
+          items: items,
+          initialIndex: index < 0 ? 0 : index,
+          resolveUrl: kIsWeb ? MediaService.instance.signedUrl : null,
+        ),
+      ),
+    );
+  }
+
+  Widget _fileBubble(ChatMessage message) {
+    if (message.mediaExpired) {
+      return _expiredMedia(
+        'الملف ده اتشال لتوفير المساحة',
+        Icons.insert_drive_file_outlined,
+      );
+    }
+    return InkWell(
+      onTap: () {
+        // على الويب لازم نفتح من **جوه** حدث الضغط: أي `await` قبل
+        // الفتح بيخلي المتصفح يعتبره مش من تفاعل مستخدم، فيفتح تاب
+        // about:blank ومش بينزّل حاجة. لو اللينك جاهز في الكاش بنفتح
+        // على طول، ولو مش جاهز بنجهّزه ونفتح.
+        final cached = _signedUrls[message.id]?.url;
+        if (cached != null) {
+          unawaited(_openUrl(cached));
+          return;
+        }
+        unawaited(() async {
+          final url = await _urlFor(message);
+          if (!mounted) return;
+          if (url == null) {
+            _toast('مش قادر أفتح الملف');
+            return;
+          }
+          await _openUrl(url);
+        }());
+      },
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.insert_drive_file_outlined,
+            size: 26,
+            color: message.senderId == widget.me.id
+                ? AppChatColors.of(context).quoteOutBar
+                : AppChatColors.of(context).quoteInBar,
+          ),
+          const SizedBox(width: Space.u8),
+          Flexible(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  message.attachmentName ?? 'ملف',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14, // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+                    fontWeight: FontWeight.w600,
+                    color: message.senderId == widget.me.id
+                        ? AppChatColors.of(context).outgoingText
+                        : AppChatColors.of(context).incomingText,
+                  ),
+                ),
+                Text(
+                  _humanSize(message.attachmentSize),
+                  style: TextStyle(
+                    fontSize: 11, // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+                    color: message.senderId == widget.me.id
+                        ? AppChatColors.of(context).outgoingTime
+                        : AppChatColors.of(context).incomingTime,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _replyBar({ChatMessage? target}) {
+    target ??= _replyingTo;
+    if (target == null) return const SizedBox.shrink();
+    String text;
+    if (target.isImage) {
+      text = 'صورة';
+    } else if (target.isVideo) {
+      text = 'فيديو';
+    } else if (target.isFile) {
+      text = target.attachmentName ?? 'ملف';
+    } else {
+      text = target.content;
+    }
+    final c = AppChatColors.of(context);
+    return Container(
+      width: double.infinity,
+      color: c.inputBarBg,
+      padding: const EdgeInsets.fromLTRB(Space.u12, Space.u6, Space.u12, Space.u0),
+      child: Row(
+        children: [
+          Icon(Icons.reply_outlined, size: 18, color: c.inputIcon,
+              textDirection: TextDirection.rtl),
+          const SizedBox(width: Space.u6),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'رد على ${widget.chat.nameOf(target.senderId)}',
+                  style: TextStyle(fontSize: 11, color: c.inputIcon), // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+                ),
+                Text(
+                  text,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12, color: c.secondaryText), // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            onPressed: () => setState(() => _replyingTo = null),
+            tooltip: 'إلغاء الرد',
+            icon: const Icon(Icons.close, size: 18),
+            color: c.secondaryText,
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// شيت المرفقات: نفس الأكشنز الخمسة، بس بصفوف واضحة — أيقونة في مربع
+  /// ملون، عنوان، وسطر توضيحي، ومساحة لمس 48+ لكل صف.
+  void _showAttachSheet() {
+    showAppSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) {
+        final colors = sheetContext.colors;
+        final texts = sheetContext.texts;
+        final spacing = sheetContext.spacing;
+        final radii = sheetContext.radii;
+        final sizes = sheetContext.sizes;
+
+        Widget option({
+          required IconData icon,
+          required String label,
+          String? hint,
+          required VoidCallback onTap,
+        }) {
+          return InkWell(
+            onTap: onTap,
+            borderRadius: BorderRadius.circular(radii.md),
+            child: Padding(
+              padding: EdgeInsetsDirectional.symmetric(
+                horizontal: spacing.lg,
+                vertical: spacing.sm,
+              ),
+              child: Row(
+                children: <Widget>[
+                  Container(
+                    width: sizes.touchTargetMin,
+                    height: sizes.touchTargetMin,
+                    decoration: BoxDecoration(
+                      color: colors.selectedRowBg,
+                      borderRadius: BorderRadius.circular(radii.md),
+                    ),
+                    child: Icon(icon, size: sizes.iconLg, color: colors.primary),
+                  ),
+                  SizedBox(width: spacing.md),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Text(
+                          label,
+                          style: texts.titleMedium?.copyWith(
+                            color: colors.textPrimary,
+                          ),
+                        ),
+                        if (hint != null)
+                          Padding(
+                            padding: EdgeInsetsDirectional.only(top: spacing.xs),
+                            child: Text(
+                              hint,
+                              style: texts.bodySmall?.copyWith(
+                                color: colors.textSecondary,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Padding(
+                padding: EdgeInsetsDirectional.fromSTEB(
+                  spacing.lg,
+                  spacing.xs,
+                  spacing.lg,
+                  spacing.sm,
+                ),
+                child: Text(
+                  'إرفاق',
+                  style: texts.titleLarge?.copyWith(color: colors.textPrimary),
+                ),
+              ),
+              option(
+                icon: Icons.image_outlined,
+                label: 'صورة من المعرض',
+                hint: 'أقصى ١٥٠ ميجا',
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  _pickAndSend(image: true);
+                },
+              ),
+              option(
+                icon: Icons.video_library_outlined,
+                label: 'فيديو من المعرض',
+                hint: 'أقصى ١٥٠ ميجا',
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  unawaited(_pickAndSendVideo(camera: false));
+                },
+              ),
+              option(
+                icon: Icons.videocam_outlined,
+                label: 'تصوير فيديو',
+                hint: 'أقصى ١٥٠ ميجا',
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  unawaited(_pickAndSendVideo(camera: true));
+                },
+              ),
+              option(
+                icon: Icons.attach_file,
+                label: 'ملف',
+                hint: 'PDF، Word، Excel، نص أو صوت',
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  _pickAndSend(image: false);
+                },
+              ),
+              option(
+                icon: Icons.emoji_emotions_outlined,
+                label: 'ملصق',
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  unawaited(_openStickerPicker());
+                },
+              ),
+              SizedBox(height: spacing.sm),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _pickAndSend({required bool image}) async {
+    if (!widget.chat.canWrite) {
+      _toast('انت قارئ في المجموعة دي — مش مسموح تبعت رسايل.');
+      return;
+    }
+    // إذن الصور بيتشرح ويتطلب لحظة الإرسال، ومش بيظهر أصلاً على أندرويد 13+
+    // لأن منتقي الصور بتاع النظام مش محتاج إذن.
+    //
+    // **الرفض مش بيقفل الخاصية**: منتقي النظام (ACTION_GET_CONTENT) بيفتح
+    // من غير إذن تخزين على أندرويد 7–12 كمان، فقبل كده كان المستخدم اللي
+    // رفض الإذن مش قادر يبعت صورة خالص رغم إنها شغالة.
+    if (image) {
+      await askForPermission(context, AppPermission.photos);
+      if (!mounted) return;
+    }
+    PickedMedia? media;
+    try {
+      media = image
+          ? await MediaService.instance.pickImage()
+          : await MediaService.instance.pickFile();
+    } on ImageFormatUnsupported catch (e) {
+      _toast(e.message);
+      return;
+    } on UnsupportedMediaType {
+      _toast('النوع ده مش مدعوم. المسموح: صور، PDF، Word، Excel، نص، وصوت.');
+      return;
+    } catch (_) {
+      _toast(image ? 'مش قادر أفتح المعرض' : 'مش قادر أفتح الملفات');
+      return;
+    }
+    if (media == null) return;
+    if (image) {
+      // الضغط صامت: الصورة بتتصغّر وتتحول WebP قبل الرفع من غير أي خطوة
+      // زيادة على المستخدم، والتوفير بيظهر في الفقاعة. اللي عايز الأصل
+      // بيفتح المفتاح من الإعدادات مرة واحدة.
+      media = await _compressImageForSend(media);
+      if (media == null) return;
+    }
+    if (!mounted) return;
+    // معاينة قبل الإرسال: المستخدم بيشوف اللي هيبعته ويكتب تعليق.
+    final caption = await _previewMedia(media);
+    if (caption == null || !mounted) return;
+    await _sendMedia(media, caption: caption);
+  }
+
+  /// اختيار فيديو من المعرض أو تصويره، ومساره كله: مصغرة، رفع، إرسال.
+  ///
+  /// حد الـ١٥٠ ميجا بيتقال **قبل** أي رفع (في القائمة وفي أول ما يتختار
+  /// الملف). الفيديو اللي أكبر من كده مش بيتحول لرسالة فاشلة: بيتبعت
+  /// كمرفق عادي، بيتعلّم `playable: false`، فبيتعرض كملف من غير مشغل.
+  Future<void> _pickAndSendVideo({required bool camera}) async {
+    if (!widget.chat.canWrite) {
+      _toast('انت قارئ في المجموعة دي — مش مسموح تبعت رسايل.');
+      return;
+    }
+    if (_sendingMedia) return;
+    if (kIsWeb && camera) {
+      // الكاميرا من المتصفح مش مدعومة في منتقي الفيديو؛ الاختيار من
+      // الجهاز شغال عادي.
+      _toast('تصوير الفيديو من المتصفح مش متاح — اختار فيديو من جهازك.');
+      return;
+    }
+
+    // التصوير بيمشي على كاميرا النظام. المعرض بيتشرح له الإذن، لكن رفضه
+    // مش بيمنع الفتح: منتقي النظام بيفتح من غير إذن تخزين.
+    if (!camera) {
+      await askForPermission(context, AppPermission.photos);
+      if (!mounted) return;
+    }
+
+    PickedMedia? media;
+    try {
+      media = await MediaService.instance.pickVideo(camera: camera);
+    } on CameraPermissionDenied {
+      // قبل كده كان بيرجع null والزرار بيبان ميّت من غير أي رسالة.
+      final blocked =
+          await PermissionService.instance.status(AppPermission.camera) ==
+              PermissionState.permanentlyDenied;
+      _toast(
+        'محتاج إذن الكاميرا عشان تصوّر',
+        actionLabel: blocked ? 'الإعدادات' : null,
+        onAction: blocked
+            ? () => PermissionService.instance.openSettings()
+            : null,
+      );
+      return;
+    } on UnsupportedMediaType {
+      _toast('صيغة الفيديو دي مش مدعومة. المسموح: mp4 وmov.'); // numerals-lint: ok (امتدادات ملفات)
+      return;
+    } catch (_) {
+      _toast('مش قادر أفتح الفيديو');
+      return;
+    }
+    if (media == null || !mounted) return;
+
+    // معاينة قبل الإرسال. الفيديو لسه مااتضغطش هنا، فالمعاينة بتعرض
+    // المصغّرة/أيقونة الفيديو — الضغط بيحصل بعد ما المستخدم يوافق.
+    final caption = await _previewMedia(media, isVideo: true);
+    if (caption == null || !mounted) return;
+
+
+    // فيديو موبايل دقيقة واحدة بيبقى ٨٠–١٥٠ ميجا. الشيت بيوري الحجم
+    // الحقيقي قبل وبعد الضغط، والمستخدم بيختار يبعت المضغوط (الافتراضي)
+    // أو الأصلي — والضغط نفسه في الخلفية، مش قافل الإرسال.
+    final original = media.localFile;
+    final choice = await _chooseVideoSend(media);
+    if (choice == null) return;
+    if (!mounted) {
+      await VideoService.instance.discard(choice.compressed);
+      return;
+    }
+    await _sendVideo(
+      choice.media,
+      original: original,
+      compressed: choice.compressed,
+      duration: choice.duration,
+      caption: caption,
+    );
+  }
+
+  /// كل ملفات المشاركة الواحدة: كل ملف بياخد معاينته وتعليقه، والمستخدم
+  /// هو اللي بيأكد كل واحد — مفيش إرسال تلقائي.
+  Future<void> _stageIncomingShares(List<PickedMedia> media) async {
+    for (final item in media) {
+      if (!mounted) return;
+      await _stageIncomingShare(item);
+    }
+  }
+
+  /// ملف جاي من «شارك مع رسايل»: نفس مسار الاختيار من الجهاز — معاينة،
+  /// تعليق، وبعدها إرسال. المستخدم هو اللي بيأكد، مفيش إرسال تلقائي.
+  Future<void> _stageIncomingShare(PickedMedia media) async {
+    if (!widget.chat.canWrite) {
+      _toast('انت قارئ في المجموعة دي — مش مسموح تبعت رسايل.');
+      return;
+    }
+    var prepared = media;
+    if (media.isImage) {
+      final compressed = await _compressImageForSend(media);
+      if (compressed == null || !mounted) return;
+      prepared = compressed;
+    }
+    final caption = await _previewMedia(prepared);
+    if (caption == null || !mounted) return;
+    await _sendMedia(prepared, caption: caption);
+  }
+
+  Future<String?> _previewMedia(
+    PickedMedia media, {
+    bool isVideo = false,
+  }) async {
+    if (!mounted) return null;
+    final Widget preview;
+    if (media.isImage) {
+      preview =
+          previewForImage(bytes: media.bytes, path: media.localFile?.path);
+    } else {
+      preview = previewFallback(isVideo: isVideo || media.isVideo);
+    }
+    return Navigator.of(context).push<String>(
+      AppPageRoute<String>(
+        builder: (_) => MediaPreviewScreen(
+          preview: preview,
+          name: media.name,
+          size: media.size,
+          isVideo: isVideo || media.isVideo,
+        ),
+      ),
+    );
+  }
+
+  /// ضغط صورة قبل الإرسال من غير أي خطوة إضافية على المستخدم.
+  ///
+  /// الافتراضي مضغوط؛ مفتاح «الجودة الأصلية» في الإعدادات بيلغي الضغط
+  /// خالص. لو الضغط مش متاح أو فشل أو اتأخر، الأصل هو اللي بيتبعت — الإرسال
+  /// ما بيفشلش بسبب الضغط أبدًا.
+  Future<PickedMedia?> _compressImageForSend(PickedMedia original) async {
+    if (AppSettings.instance.imageOriginalQuality.value) return original;
+    final prepared = await MediaService.instance.prepareImageForSend(original);
+    return prepared.preferred;
+  }
+
+  /// اختيار الفيديو: الحجم قبل وبعد، والضغط في الخلفية.
+  ///
+  /// الفيديو الصغير (أقل من ٣ ميجا) بيعدي زي ما هو — إعادة ترميزه وقت
+  /// وبطارية من غير توفير محسوس. واللي أكبر من الحد بيتضغط لحد ما يدخل
+  /// تحت الحد (مفيش اختيار «الأصلي» ساعتها لأنه هيترفض من الباكت).
+  Future<_VideoSendChoice?> _chooseVideoSend(PickedMedia original) async {
+    final native = original.localFile != null;
+    if (!native || original.size <= VideoService.compressFloor) {
+      return _VideoSendChoice(media: original);
+    }
+    if (original.size > VideoMedia.maxBytes) {
+      final result = await _compressVideo(original);
+      if (!mounted) {
+        await VideoService.instance.discard(result?.file);
+        return null;
+      }
+      if (result == null) {
+        _toast('مش قادر أضغط الفيديو ده — جرّب فيديو أصغر.');
+        return null;
+      }
+      if (!result.fits) {
+        await VideoService.instance.discard(result.file);
+        if (!mounted) return null;
+        _toast(_tooLongMessage(result));
+        return null;
+      }
+      return _VideoSendChoice(
+        media: _videoMediaFrom(result),
+        duration: result.duration,
+        compressed: result.file,
+      );
+    }
+
+    final progress = ValueNotifier<MediaSendProgress>(
+      MediaSendProgress(originalBytes: original.size, busy: true, progress: 0),
+    );
+    var cancelled = false;
+    final job = VideoService.instance
+        .compressTo720p(
+      video: original.file,
+      onProgress: (value) {
+        if (cancelled) return;
+        progress.value = MediaSendProgress(
+          originalBytes: original.size,
+          progress: value,
+          busy: true,
+        );
+      },
+    )
+        .then((value) {
+      if (!cancelled) {
+        final smaller = value != null && value.size > 0 && value.size < original.size;
+        progress.value = MediaSendProgress(
+          originalBytes: original.size,
+          compressedBytes: smaller ? value.size : null,
+          busy: false,
+          failed: !smaller,
+        );
+      }
+      return value;
+    });
+    final choice = await showMediaSendSheet(
+      context: context,
+      kind: MediaSendKind.video,
+      progress: progress,
+      preferOriginal: AppSettings.instance.videoOriginalQuality.value,
+    );
+    cancelled = true;
+    progress.dispose();
+    final value = await job;
+    final usable = value != null && value.size > 0 && value.size < original.size;
+    if (choice == null) {
+      await VideoService.instance.discard(value?.file);
+      return null;
+    }
+    if (choice == MediaSendChoice.original || !usable) {
+      await VideoService.instance.discard(value?.file);
+      return _VideoSendChoice(media: original);
+    }
+    return _VideoSendChoice(
+      media: _videoMediaFrom(value),
+      duration: value.duration,
+      compressed: value.file,
+    );
+  }
+
+  /// PickedMedia من ناتج الضغط (الاسم والنوع بيتحددوا من الامتداد الفعلي).
+  PickedMedia _videoMediaFrom(CompressedVideo result) {
+    final ext = result.file.path.split('.').last.toLowerCase();
+    final safeExt = VideoMedia.mimeFor('a.$ext') == null ? 'mp4' : ext;
+    return PickedMedia(
+      file: result.file,
+      name: 'فيديو_${DateTime.now().millisecondsSinceEpoch}.$safeExt',
+      mime: VideoMedia.mimeFor('a.$safeExt') ?? 'video/mp4',
+      size: result.size,
+      isVideo: true,
+    );
+  }
+
+  /// ضغط الفيديو مع شريط تقدم واضح.
+  Future<CompressedVideo?> _compressVideo(PickedMedia media) async {
+    if (!mounted) return null;
+    setState(() {
+      _videoJobLabel = 'بنجهّز الفيديو…';
+      _videoJobProgress = 0;
+    });
+    try {
+      return await VideoService.instance.compressToFit(
+        video: media.file,
+        maxBytes: VideoMedia.maxBytes,
+        onProgress: (progress) {
+          if (!mounted) return;
+          setState(() => _videoJobProgress = progress);
+        },
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _videoJobLabel = null;
+          _videoJobProgress = null;
+        });
+      }
+    }
+  }
+
+  /// رسالة «الفيديو طويل جدًا»: الحجم الحالي، والحد، والمدة اللي تنفع.
+  String _tooLongMessage(CompressedVideo result) {
+    final allowed = VideoMedia.allowedDuration(
+      original: result.duration,
+      compressedBytes: result.size,
+      maxBytes: VideoMedia.maxBytes,
+    );
+    final size = _humanSize(result.size);
+    final limit = _humanSize(VideoMedia.maxBytes);
+    if (allowed == null) {
+      return 'الفيديو طويل جدًا: بعد الضغط لسه $size والحد $limit. جرّب فيديو أقصر.';
+    }
+    return 'الفيديو طويل جدًا: بعد الضغط لسه $size والحد $limit. '
+        'أقصى مدة تنفع حوالي ${Ar.number(allowed.inMinutes)} دقيقة — قصّ الفيديو وجرّب تاني.';
+  }
+
+  /// بيبعت فيديو: مصغرة أولاً (لو ممكن)، وبعدين الفيديو، وبعدين الرسالة.
+  ///
+  /// نوع الرسالة 'file' (أنواع الرسايل المسموحة مفيهاش 'video')، والفرق
+  /// في الـ mime: أي فيديو مسجّل كـ video/* بيتعرض بمشغل جوه الشات.
+  Future<void> _sendVideo(
+    PickedMedia media, {
+    File? original,
+    File? compressed,
+    Duration? duration,
+    String? caption,
+  }) async {
+    if (_sendingMedia) return;
+    final replyTo = _replyingTo?.id;
+    setState(() => _sendingMedia = true);
+    _beginUpload(
+      'الفيديو',
+      () => _sendVideo(
+        media,
+        original: original,
+        compressed: compressed,
+        duration: duration,
+        caption: caption,
+      ),
+    );
+    // المصغرة من الفيديو الأصلي (جودة أعلى)، والضغط بيأثر على المرفوع بس.
+    //
+    // الموبايل: المصغرة والمدة من بلجن الفيديو. الويب: البلجن مش موجود
+    // (dart:io)، فبناخد أول فريم من عنصر <video> في المتصفح نفسه ونرسمه على
+    // canvas، والمدة من loadedmetadata — نفس الحاجة اللي بتشوفها على الموبايل.
+    File? thumb;
+    Uint8List? thumbBytes;
+    if (original != null) {
+      thumb = await VideoService.instance.thumbnailFor(original);
+      duration ??= await VideoService.instance.durationOf(original);
+    } else if (kIsWeb && media.bytes != null) {
+      // المدة من بايتات الملف نفسها (مفيش dart:io ولا بلجن على الويب).
+      final meta = readVideoMeta(media.bytes!);
+      final metaMs = meta.durationMs ?? 0;
+      if (metaMs > 0) duration = Duration(milliseconds: metaMs);
+      // المصغرة محتاجة المتصفح: أول فريم عند 0.5 ثانية على canvas.
+      var probe = await probeVideoBytes(media.bytes!, mime: media.mime);
+      thumbBytes = probe?.thumbnail;
+      duration ??= probe?.duration;
+      if (thumbBytes == null) {
+        // محاولة تانية من أول فريم: فيديو قصير أو بِت ريت غريب ممكن ما
+        // يدّيش فريم عند نص ثانية.
+        probe = await probeVideoBytes(
+          media.bytes!,
+          mime: media.mime,
+          seekSeconds: 0,
+        );
+        thumbBytes = probe?.thumbnail;
+        duration ??= probe?.duration;
+      }
+      if (thumbBytes == null) {
+        // مهم يتسجل: من غير كده الفيديو بيتبعت بلا مصغرة والفشل بيعدي صامت.
+        debugPrint('video thumb: المتصفح ما رجّعش فريم — هيتبعت بلا مصغرة');
+      }
+    }
+    try {
+      final path = await MediaService.instance.upload(
+        chatId: widget.chat.id,
+        uid: widget.me.id,
+        media: media,
+        onProgress: _onUploadProgress,
+      );
+      // المصغرة مش حرجة: لو فشلت، الفيديو بيتبعت وبيتعرض ببديل بسيط.
+      final thumbPath = thumbBytes != null
+          ? await _uploadThumbBytes(thumbBytes)
+          : await _uploadThumb(thumb);
+      if (thumbPath == null && (thumbBytes != null || thumb != null)) {
+        // المصغرة اتولدت بس الرفع فشل: الرسالة هتتحفظ من غيرها — بنسجّل
+        // السبب بدل ما يبان كأن التوليد ما اشتغلش.
+        debugPrint('video thumb: رفع المصغرة فشل — الرسالة هتتحفظ بلا مصغرة');
+      }
+      final clientId = newClientMessageId();
+      final sent = await _insertVideoMessage(
+        media: media,
+        path: path,
+        thumbPath: thumbPath,
+        replyTo: replyTo,
+        clientId: clientId,
+        duration: duration,
+        caption: caption,
+      );
+      if (!mounted) return;
+      _endUpload();
+      if (sent != null) {
+        setState(() {
+          _bySeq[sent.seq] = sent;
+          _replyingTo = null;
+        });
+      }
+    } catch (e) {
+      if (!mounted) return;
+      // فشل دائم: نفس الملف هيفشل بنفس الشكل كل مرة.
+      if (MediaService.isTooLargeError(e)) {
+        _dismissUpload();
+        _toast('الفيديو أكبر من ١٥٠ ميجا — مش هينفع يتبعت. اختار فيديو أصغر.');
+        return;
+      }
+      if (isOfflineError(e) && media.localFile == null) {
+        // على الويب مفيش طابور ملفات على القرص.
+        _dismissUpload();
+        _toast('مفيش نت — جرّب تبعت الفيديو تاني لما الشبكة ترجع.');
+      } else if (isOfflineError(e)) {
+        _dismissUpload();
+        await _queueVideo(
+          media: media,
+          thumb: thumb,
+          replyTo: replyTo,
+          duration: duration,
+        );
+      } else {
+        _failUpload('فشل رفع الفيديو — ${AuthService.arabicError(e)}');
+      }
+    } finally {
+      // المؤقتات (المصغرة وناتج الضغط) خلص دورها في كل الحالات: الطابور
+      // بياخد نسخة دائمة من الملف قبل ما نوصل هنا.
+      await VideoService.instance.discard(thumb);
+      await VideoService.instance.discard(compressed);
+      if (mounted) setState(() => _sendingMedia = false);
+    }
+  }
+
+  /// بتخزّن رسالة الفيديو بنوع `video`.
+  ///
+  /// لو الداتابيز لسه على القيد القديم (`messages_type_check` من غير
+  /// video) بترجع لـ`file` بنفس البيانات — الصورة والمشغل بيعتمدوا على
+  /// الـmime مش على النوع، فالإرسال ما بيفشلش أبداً بسبب القيد.
+  Future<ChatMessage?> _insertVideoMessage({
+    required PickedMedia media,
+    required String path,
+    required String? thumbPath,
+    required String? replyTo,
+    required String clientId,
+    Duration? duration,
+    String? caption,
+  }) async {
+    final durationMs = duration?.inMilliseconds ?? 0;
+    final typed = caption?.trim() ?? '';
+    Map<String, dynamic> metadata() => <String, dynamic>{
+          ...media.toMetadata(path),
+          if (thumbPath != null) 'thumb': thumbPath,
+          // شارة المدة على الفقاعة — من غيرها الفيديو بيبان من غير طول.
+          if (durationMs > 0) 'duration_ms': durationMs,
+          ...?_replyMetadata(replyTo),
+        };
+    Future<ChatMessage?> insert(String type) => widget.repository.sendMessage(
+          chatId: widget.chat.id,
+          senderId: widget.me.id,
+          text: typed.isNotEmpty ? typed : VideoMedia.displayName(media.name),
+          clientMsgId: clientId,
+          type: type,
+          metadata: metadata(),
+          replyTo: replyTo,
+        );
+    try {
+      return await insert('video');
+    } on PostgrestException catch (e) {
+      if (e.code != '23514') rethrow;
+      return insert('file');
+    }
+  }
+
+  /// نفس [_uploadThumb] بس من بايتات (الويب: أول فريم من المتصفح).
+  Future<String?> _uploadThumbBytes(Uint8List bytes) async {
+    if (bytes.isEmpty) return null;
+    try {
+      final stamp = DateTime.now().millisecondsSinceEpoch;
+      return await MediaService.instance.upload(
+        chatId: widget.chat.id,
+        uid: widget.me.id,
+        media: PickedMedia.fromBytes(
+          bytes: bytes,
+          // اسم ASCII: العربي بيتحوّل لشرطات سفلية في المسار، وكان بيطلع
+          // اسم زي `1797___1797.jpg`.
+          name: 'thumb_$stamp.jpg',
+          mime: 'image/jpeg',
+          isImage: true,
+        ),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// بيرفع الصورة المصغرة ويرجّع مسارها، أو null لو مش قادر.
+  Future<String?> _uploadThumb(File? thumb) async {
+    if (thumb == null) return null;
+    try {
+      final size = await thumb.length();
+      final stamp = DateTime.now().millisecondsSinceEpoch;
+      return await MediaService.instance.upload(
+        chatId: widget.chat.id,
+        uid: widget.me.id,
+        media: PickedMedia(
+          file: thumb,
+          name: 'مصغرة_$stamp.jpg',
+          mime: 'image/jpeg',
+          size: size,
+          isImage: true,
+        ),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// فيديو مشي في الطابور: الفيديو والمصغرة بيتحفظوا على الجهاز، والمسار
+  /// المحلي للمصغرة بيمشي في الـ metadata لحد ما تترفع مع الفيديو.
+  Future<void> _queueVideo({
+    required PickedMedia media,
+    required File? thumb,
+    String? replyTo,
+    Duration? duration,
+  }) async {
+    String? thumbLocal;
+    if (thumb != null) {
+      try {
+        final dir = Directory(
+          '${(await getApplicationSupportDirectory()).path}/outbox_media/${widget.me.id}',
+        );
+        if (!await dir.exists()) await dir.create(recursive: true);
+        final target = File(
+          '${dir.path}/thumb_${DateTime.now().millisecondsSinceEpoch}.jpg',
+        );
+        await thumb.copy(target.path);
+        thumbLocal = target.path;
+      } catch (_) {
+        thumbLocal = null;
+      }
+    }
+    await _queueMedia(
+      file: media.file,
+      name: media.name,
+      mime: media.mime,
+      size: media.size,
+      isImage: false,
+      text: VideoMedia.displayName(media.name),
+      type: 'file',
+      replyTo: replyTo,
+      extra: <String, dynamic>{
+        ...?_replyMetadata(replyTo),
+        if (thumbLocal != null) 'thumb_local': thumbLocal,
+        if ((duration?.inMilliseconds ?? 0) > 0)
+          'duration_ms': duration!.inMilliseconds,
+      },
+    );
+    await VideoService.instance.discard(thumb);
+  }
+
+  /// بيمسح الملف المؤقت بعد ما الرسالة تتبعت فعلاً.
+  ///
+  /// الملفات اللي بنعملها بنفسنا في مجلد الكاش: `cmp_*` (ناتج ضغط
+  /// الصورة) و`voice_*` (التسجيل). قبل كده كانت بتفضل بعد الإرسال
+  /// وبتتراكم لحد ما النظام ينضف الكاش لوحده.
+  ///
+  /// بنمسح بعد النجاح بس: لو الرسالة دخلت الطابور، الملف لسه محتاجينه.
+  Future<void> _discardTempAfterSend(File? file) async {
+    if (file == null) return;
+    final name = file.uri.pathSegments.isEmpty
+        ? file.path.split('/').last
+        : file.uri.pathSegments.last;
+    if (!name.startsWith('cmp_') && !name.startsWith('voice_')) return;
+    try {
+      if (await file.exists()) await file.delete();
+    } catch (_) {
+      // مش حرج: الكاش بيتنضف لوحده
+    }
+  }
+
+  /// بتحط ملف في الطابور بمكان دائم، عشان ما يضيعش لو التطبيق اتقفل.
+  Future<void> _queueMedia({
+    required File file,
+    required String name,
+    required String mime,
+    required int size,
+    required bool isImage,
+    required String text,
+    required String type,
+    String? replyTo,
+    Map<String, dynamic>? extra,
+  }) async {
+    final clientId = newClientMessageId();
+    String? stashed;
+    try {
+      final dir = Directory(
+        '${(await getApplicationSupportDirectory()).path}/outbox_media/${widget.me.id}',
+      );
+      if (!await dir.exists()) await dir.create(recursive: true);
+      final safe = name.replaceAll(RegExp(r'[^\w\.\-]+'), '_');
+      final target =
+          File('${dir.path}/${DateTime.now().millisecondsSinceEpoch}_$safe');
+      await file.copy(target.path);
+      stashed = target.path;
+    } catch (_) {
+      if (mounted) _toast('مش قادر أحفظ الملف — جرّب تاني');
+      return;
+    }
+    final queued = await Outbox.instance.enqueue(OutboxItem(
+      clientMsgId: clientId,
+      chatId: widget.chat.id,
+      text: text,
+      createdAt: DateTime.now(),
+      type: type,
+      replyTo: replyTo,
+      metadata: <String, dynamic>{
+        'name': name,
+        'mime': mime,
+        'size': size,
+        ...?extra,
+      },
+      localPath: stashed,
+    ));
+    if (!mounted) return;
+    if (!queued) {
+      // الطابور مليان: بنمسح النسخة اللي حفظناها عشان ما تفضلش ميديا
+      // يتيمة على الجهاز من غير رسالة.
+      try {
+        await File(stashed).delete();
+      } catch (_) {}
+      _toast(Outbox.instance.lastWriteError != null
+          ? 'مش قادر أحفظ الملف على الجهاز — المساحة خلصت؟'
+          : 'الطابور مليان — امسح شوية رسايل مستنية وجرّب تاني');
+      return;
+    }
+    setState(() {
+      _outboxCount = _outboxCount + 1;
+      _replyingTo = null;
+    });
+    _toast('مفيش نت — الملف هيتبعت لوحده لما يرجع');
+  }
+
+  /// بيبعت ملصق: رسالة نوعها sticker، والمسار والباكت في الـ metadata.
+  Future<void> _sendSticker(StickerItem sticker, String packId) async {
+    final clientId = newClientMessageId();
+    final optimistic = ChatMessage(
+      id: 'local-$clientId',
+      chatId: widget.chat.id,
+      seq: _localSeq(),
+      senderId: widget.me.id,
+      content: '',
+      type: 'sticker',
+      createdAt: DateTime.now(),
+      metadata: <String, dynamic>{'path': sticker.path, 'pack_id': packId},
+      clientMsgId: clientId,
+      localStatus: MessageStatus.sending,
+    );
+    setState(() => _outgoing.insert(0, optimistic));
+    try {
+      final sent = await widget.repository.sendMessage(
+        chatId: widget.chat.id,
+        senderId: widget.me.id,
+        text: '',
+        clientMsgId: clientId,
+        type: 'sticker',
+        metadata: <String, dynamic>{'path': sticker.path, 'pack_id': packId},
+        replyTo: _replyingTo?.id,
+      );
+      if (!mounted) return;
+      setState(() {
+        _outgoing.removeWhere((m) => m.clientMsgId == clientId);
+        if (sent != null) _bySeq[sent.seq] = sent;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _markOutgoing(clientId, MessageStatus.failed));
+      _toast(AuthService.arabicError(e));
+    }
+  }
+
+  Future<void> _openStickerPicker() async {
+    final picked = await showAppSheet<StickerItem>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => StickerPickerSheet(store: _stickers),
+    );
+    if (picked == null || !mounted) return;
+    await _sendSticker(picked, BuiltinStickers.packIdForPath(picked.path));
+  }
+
+  Future<void> _sendMedia(PickedMedia media, {String? caption}) async {
+    if (_sendingMedia) return;
+    final replyTo = _replyingTo?.id;
+    final label = media.isImage ? 'الصورة' : 'الملف';
+    setState(() => _sendingMedia = true);
+    // إعادة المحاولة بتعيد نفس الملف بنفس التعليق: الشبكة تقطع في النص
+    // فالمستخدم ما يبقاش مضطر يختار الملف ويكتب التعليق من الأول.
+    _beginUpload(label, () => _sendMedia(media, caption: caption));
+    try {
+      final path = await MediaService.instance.upload(
+        chatId: widget.chat.id,
+        uid: widget.me.id,
+        media: media,
+        onProgress: _onUploadProgress,
+      );
+      final typed = caption?.trim() ?? '';
+      final sent = await widget.repository.sendMessage(
+        chatId: widget.chat.id,
+        senderId: widget.me.id,
+        text: typed.isNotEmpty ? typed : (media.isImage ? 'صورة' : media.name),
+        clientMsgId: newClientMessageId(),
+        type: media.isImage ? 'image' : 'file',
+        metadata: <String, dynamic>{
+          ...media.toMetadata(path),
+          ...?_replyMetadata(replyTo),
+        },
+        replyTo: replyTo,
+      );
+      if (!mounted) return;
+      _endUpload();
+      if (sent != null) {
+        setState(() {
+          _bySeq[sent.seq] = sent;
+          _replyingTo = null;
+        });
+        await _discardTempAfterSend(media.localFile);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      // فشل دائم: نفس الملف هيفشل بنفس الشكل كل مرة، فمش بيدخل الطابور.
+      if (MediaService.isPermanentUploadError(e)) {
+        _dismissUpload();
+        if (e is MediaStorageFull) {
+          _toast(MediaService.permanentUploadMessage(e));
+        } else {
+          final limit = MediaService.limitFor(
+            mime: media.mime,
+            isVideo: media.isVideo,
+          );
+          _toast(
+            limit == MediaService.maxVideoBytes
+                ? 'الفيديو أكبر من ١٥٠ ميجا — مش هينفع يتبعت. اختار فيديو أصغر.'
+                : 'الملف أكبر من ١٥٠ ميجا — مش هينفع يتبعت. اختار ملف أصغر.',
+          );
+        }
+        return;
+      }
+      if (isOfflineError(e) && media.localFile == null) {
+        _dismissUpload();
+        _toast('مفيش نت — جرّب تبعت الملف تاني لما الشبكة ترجع.');
+      } else if (isOfflineError(e)) {
+        _dismissUpload();
+        await _queueMedia(
+          file: media.localFile!,
+          name: media.name,
+          mime: media.mime,
+          size: media.size,
+          isImage: media.isImage,
+          text: _typedOrName(caption, media),
+          type: media.isImage ? 'image' : 'file',
+          replyTo: replyTo,
+          extra: _replyMetadata(replyTo),
+        );
+      } else {
+        // فشل عابر (سيرفر/شبكة): الشريط بيفضل بزرار إعادة المحاولة بدل
+        // ما الملف يضيع والمستخدم يبدأ من الأول.
+        _failUpload('فشل رفع $label — ${AuthService.arabicError(e)}');
+      }
+    } finally {
+      if (mounted) setState(() => _sendingMedia = false);
+    }
+  }
+
+  /// نص الرسالة: التعليق لو المستخدم كتبه، وإلا الاسم الافتراضي.
+  String _typedOrName(String? caption, PickedMedia media) {
+    final typed = caption?.trim() ?? '';
+    if (typed.isNotEmpty) return typed;
+    return media.isImage ? 'صورة' : media.name;
+  }
+
+  bool _sameDay(DateTime a, DateTime b) {
+    final x = a.toLocal();
+    final y = b.toLocal();
+    return x.year == y.year && x.month == y.month && x.day == y.day;
+  }
+
+  Widget _daySeparator(DateTime at) {
+    final c = AppChatColors.of(context);
+    final local = at.toLocal();
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final day = DateTime(local.year, local.month, local.day);
+    final diff = today.difference(day).inDays;
+    final String label;
+    if (diff == 0) {
+      label = 'اليوم';
+    } else if (diff == 1) {
+      label = 'أمس';
+    } else {
+      label = Ar.date(local);
+    }
+    // فاصل اليوم: شيب صغير بحشوة فاتحة ونص هادي، زي المرجع.
+    return Container(
+      margin: const EdgeInsets.only(top: Space.u14, bottom: Space.u12),
+      padding: const EdgeInsets.symmetric(
+        horizontal: Space.u14,
+        vertical: Space.u6,
+      ),
+      decoration: BoxDecoration(
+        color: c.dateChipBg,
+        borderRadius: BorderRadius.circular(Radii.r16),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: ChatTypography.dateSize + 0.5, // design-lint: ok
+          fontWeight: FontWeight.w500,
+          height: 1.2,
+          letterSpacing: 0,
+          color: c.dateChipText,
+        ),
+      ),
+    );
+  }
+
+  /// علامة الحالة لرسايلي — نفس منطق واتساب بالترتيب:
+  /// ساعة = لسه على الجهاز (مفيش نت)، ✓ = السيرفر حفظها،
+  /// ✓✓ رمادي = وصلت جهاز الطرف التاني، ✓✓ أزرق = اتقرت،
+  /// وعلامة خطأ تدوس عليها تحاول تاني.
+  Widget _tick(ChatMessage message) {
+    final c = AppChatColors.of(context);
+    final state = deliveryStateOf(
+      localStatus: message.localStatus,
+      seq: message.seq,
+      deliveredCeiling: _deliveredCeiling,
+      readCeiling: _readCeiling,
+    );
+    final mark = _tickMark(message, state, c);
+    // التكات بتنبض لما حالتها تتغير بس (صف ١١ و١٢): 0.8→1 في 120ms،
+    // وقراءة بتكبّر شوية مع popCurve في 200ms.
+    final read = state == DeliveryState.read;
+    return TweenAnimationBuilder<double>(
+      key: ValueKey<DeliveryState>(state),
+      tween: Tween<double>(begin: 0.8, end: 1),
+      duration: read ? context.motion.normal : context.motion.fast,
+      curve: read ? context.motion.popCurve : context.motion.emphasizedCurve,
+      builder: (context, scale, child) =>
+          Transform.scale(scale: scale, child: child),
+      child: mark,
+    );
+  }
+
+  Widget _tickMark(
+    ChatMessage message,
+    DeliveryState state,
+    AppChatColors c,
+  ) {
+    switch (state) {
+      case DeliveryState.pending:
+        return Icon(
+          Icons.schedule_rounded,
+          size: Sizes.tickIconState,
+          color: c.outgoingTime,
+        );
+      case DeliveryState.failed:
+        return Icon(
+          Icons.error_outline_rounded,
+          size: Sizes.tickIconState,
+          color: context.colors.danger,
+        );
+      case DeliveryState.sent:
+        return TickMark(color: c.statusSent, count: 1);
+      case DeliveryState.delivered:
+        return TickMark(color: c.statusDelivered, count: 2);
+      case DeliveryState.read:
+        return TickMark(color: c.statusRead, count: 2);
+    }
+  }
+
+  /// الطرف التاني في محادثة فردية  /// الطرف التاني في محادثة فردية (null في الجروب أو لو الحساب اتحذف).
+  String? get _otherUid {
+    if (widget.chat.isGroup) return null;
+    for (final m in widget.chat.members) {
+      if (m.userId != widget.me.id) return m.userId;
+    }
+    return null;
+  }
+
+  /// حالة الطرف التاني الجاهزة للعرض في العنوان.
+  PresenceStatus get _otherPresence => presenceStatusOf(_otherLastSeen);
+
+  /// سطر الحالة القصير في الهيدر: «متصل الآن» أو «آخر ظهور» + وقت قصير.
+  ///
+  /// التاريخ الكامل (يوم/شهر/سنة) كان بيطلع «آخر ظهور 2/1/2020» ويفيض
+  /// فيتقطع بنقط. للقديم بنعرض يوم/شهر بس، ولو مفيش معلومة بنسيب السطر
+  /// فاضي بدل نص مقطوع.
+  String get _shortPresenceLabel {
+    final presence = _otherPresence;
+    if (!presence.known) return '';
+    if (presence.online) return 'متصل الآن';
+    final lastSeen = _otherLastSeen?.toLocal();
+    if (lastSeen == null) return presence.label;
+    final diff = DateTime.now().difference(lastSeen);
+    if (diff.inHours < 24) return presence.label;
+    // تاريخ نسبي مش رقم مجرد: أيام، وبعد شهر شهور، وبعد سنة سنوات.
+    if (diff.inDays < 30) {
+      final days = diff.inDays;
+      return 'آخر ظهور قبل ${Ar.number(days)} ${days == 1 ? 'يوم' : 'يوم'}';
+    }
+    final months = (diff.inDays / 30).floor();
+    if (months < 12) {
+      return 'آخر ظهور قبل ${Ar.number(months)} ${months == 1 ? 'شهر' : 'شهور'}';
+    }
+    final years = (months / 12).floor();
+    return 'آخر ظهور قبل ${Ar.number(years)} ${years == 1 ? 'سنة' : 'سنين'}';
+  }
+
+  /// بيسأل السيرفر عن آخر ظهور للطرف التاني.
+  Future<void> _refreshPresence() async {
+    final uid = _otherUid;
+    if (uid == null || uid.isEmpty) return;
+    try {
+      final at = await widget.repository.lastSeenOf(widget.chat.id, uid);
+      if (mounted && at != _otherLastSeen) {
+        setState(() => _otherLastSeen = at);
+      }
+    } catch (_) {
+      // نت أو صلاحيات — بنسيب آخر قيمة معروفة زي ما هي
+    }
+  }
+
+  /// بروفايل الطرف التاني في محادثة فردية: الاسم و@اليوزر وآخر ظهور.
+  Future<void> _openContactProfile() async {
+    final uid = _otherUid;
+    if (uid == null) return;
+    // بنجيب آخر ظهور لحظة الفتح بدل ما نعرض قيمة ممكن يكون بقالها 30 ثانية.
+    await _refreshPresence();
+    if (!mounted) return;
+    final member = widget.chat.memberById(uid);
+    final name = widget.chat.nameOf(uid);
+    final presence = _otherPresence;
+    await showAppSheet<void>(
+      context: context,
+      backgroundColor: context.colors.card,
+      // على التابلت الشيت كان بيتحسب بعرض المحتوى (~108px) فالنص بيتقطع.
+      // حد أقصى 400 وعرض كامل لحد الحد ده.
+      constraints: const BoxConstraints(maxWidth: Layout.maxWidthSheet),
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(Space.u20),
+          child: SizedBox(
+            width: double.infinity,
+            child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              UserAvatar(
+                uid: uid,
+                name: name,
+                path: member?.avatarUrl,
+                radius: 34,
+              ),
+              SizedBox(height: context.spacing.md),
+              Text(name, style: context.typography.chatTitle),
+              if (member != null && member.username.isNotEmpty) ...<Widget>[
+                SizedBox(height: context.spacing.xs),
+                Text(
+                  '@${member.username}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textDirection: TextDirection.ltr,
+                  style: context.typography.meta,
+                ),
+              ],
+              if (presence.known) ...<Widget>[
+                SizedBox(height: context.spacing.sm),
+                Text(
+                  presence.label,
+                  style: context.typography.meta.copyWith(
+                    color: presence.online
+                        ? context.colors.primary
+                        : context.colors.textDisabled,
+                  ),
+                ),
+              ],
+              SizedBox(height: context.spacing.lg),
+              TextButton(
+                onPressed: () => Navigator.of(sheetContext).pop(),
+                child: const Text('تمام'),
+              ),
+            ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// نص الرسالة، ومعاه "اقرأ المزيد" لو طويلة.
+  ///
+  /// الرسالة الطويلة كانت بتاخد الشاشة كلها في فقاعة واحدة، وده بيخلي
+  /// المحادثة صعبة تتابع.
+  /// لون اسم المرسل في الجروبات: ثابت لكل عضو، مش بيتغير مع إعادة البناء.
+  Color _senderColor(AppChatColors c, String uid) {
+    final palette = c.groupSenderColors;
+    if (palette.isEmpty) return c.secondaryText;
+    final sum = uid.codeUnits.fold<int>(0, (a, b) => a + b);
+    return palette[sum % palette.length];
+  }
+
+  /// الوقت والصح جوه الفقاعة: بيتلزقوا في آخر سطر لو فيه مكان، وإلا
+  /// بينزلوا سطر جديد في نفس الناحية (نهاية النص = الشمال في RTL).
+  /// ستايل الوقت/«معدّلة» جوه الفقاعة. المقاس واللون من نفس المصدر عشان
+  /// حساب العرض والرسم ما يختلفوش.
+  TextStyle _metaStyle(AppChatColors c, {required bool mine}) {
+    return TextStyle(
+      // الميتا بخط نص الرسالة نفسه (Naskh): أرقامه العربية-الهندية أكبر
+      // وأوضح من Cairo على نفس المقاس، وده اللي واتساب أندرويد بيعمله.
+      fontFamily: AppFonts.chatNaskhOverride ?? AppFonts.chatNaskh, // design-lint: ok (خط المحادثة من التوكن)
+      fontSize: 13, // design-lint: ok (مقاس الميتا 13sp من القياس)
+      fontWeight: FontWeight.w600,
+      height: 1.2,
+      letterSpacing: 0,
+      fontFeatures: const <FontFeature>[ChatTypography.tabular],
+      color: mine ? c.outgoingTime : c.incomingTime,
+    );
+  }
+
+  /// عرض الميتا اللي محتاجينه في آخر سطر: الوقت + مسافة + التكات.
+  double _metaWidth(ChatMessage message,
+      {required bool mine, required BuildContext ctx}) {
+    final TextPainter tp = TextPainter(
+      text: TextSpan(
+        text: _clock(message.createdAt),
+        style: DefaultTextStyle.of(ctx)
+            .style
+            .merge(_metaStyle(AppChatColors.of(ctx), mine: mine)),
+      ),
+      textDirection: TextDirection.ltr,
+      textScaler: MediaQuery.textScalerOf(ctx),
+    )..layout();
+    double width = tp.width + 2; // عرض الأرقام في Cairo أوسع شوية من الحساب
+    if (message.editedAt != null) width += 34; // «معدّلة» + مسافتها
+    if (mine) width += 4 + TickMark.width;
+    return width;
+  }
+
+  Widget _meta(ChatMessage message, {required bool mine}) {
+    final c = AppChatColors.of(context);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        if (message.editedAt != null)
+          Padding(
+            padding: const EdgeInsetsDirectional.only(end: Space.u6),
+            child: Text(
+              'معدّلة',
+              style: TextStyle(
+                fontSize: 10, // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+                color: c.secondaryText,
+              ),
+            ),
+          ),
+        // الترتيب داخل الصف لاتجاه LTR عشان «✓✓ 10:26» تتقرأ صح مهما
+        // كان اتجاه الفقاعة.
+        // في RTL الوقت في أول الصف (يمين) والتكات بعده (شمال)، زي واتساب.
+        // عزل اتجاهي حوالين الوقت عشان النقطتين ما يتقلبوش في العرض.
+        Directionality(
+          textDirection: TextDirection.rtl,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Text(
+                '\u2066${_clock(message.createdAt)}\u2069',
+                style: _metaStyle(c, mine: mine),
+              ),
+              if (mine) ...<Widget>[
+                const SizedBox(width: 4), // design-lint: ok (مسافة الوقت-التك 4dp)
+                _tick(message),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _messageText(ChatMessage message, {required bool mine}) {
+    final c = AppChatColors.of(context);
+    final text = message.content;
+    // مقاسات نص الرسالة محليًا لحد ما التوكنز تتحدّث من صاحبها:
+    // Naskh 16 / 1.5، وtracking صفر (أي tracking بيقطع الوصل العربي).
+    final style = TextStyle(
+      fontSize: 16, // design-lint: ok (نص الرسالة 16sp محلي لحد ما التوكنز تتحدّث)
+      fontWeight: ChatTypography.messageWeight,
+      height: 1.5, // design-lint: ok (ارتفاع السطر 1.5 للنص العربي)
+      letterSpacing: 0,
+      leadingDistribution: TextLeadingDistribution.even,
+      color: mine ? c.outgoingText : c.incomingText,
+    );
+    final long = text.length > 700 || '\n'.allMatches(text).length > 10;
+    final expanded = _expandedMessages.contains(message.id);
+    // الوقت مش جوه النص: النص بيتقاس بعرضه الكامل، والوقت بيتحط على حرف
+    // النهاية في آخر سطر (شوف التخطيط تحت). مفيش WidgetSpan خالص.
+    final int? maxLines = long && !expanded ? 10 : null;
+    final TextOverflow? overflow = long && !expanded ? TextOverflow.ellipsis : null;
+    const double metaGap = 8; // design-lint: ok
+    const double metaStackGap = 2; // design-lint: ok
+    final Widget body = LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        final double avail = constraints.maxWidth;
+        final TextStyle metaStyle = _metaStyle(c, mine: mine);
+        // القياس بنفس الستايل الفعّال اللي النص بيترسم بيه، ومن نفس المكان
+        // في الشجرة (جوه الـScaffold): من غير كده الخط بيطلع فاضي في القياس
+        // والعرض المقاس بيطلع غلط والفقاعة بتاخد أقصى عرض على الفاضي.
+        final TextStyle measureStyle =
+            DefaultTextStyle.of(context).style.merge(style);
+        final TextScaler scaler = MediaQuery.textScalerOf(context);
+        final double metaW = _metaWidth(message, mine: mine, ctx: context);
+        final double metaH =
+            (metaStyle.fontSize ?? 11) * (metaStyle.height ?? 1.2);
+        double lastLine = 0;
+        double widest = 0;
+        double textH = 0;
+        if (avail.isFinite && avail > 0) {
+          final TextPainter tp = TextPainter(
+            text: TextSpan(text: text, style: measureStyle),
+            // RTL صريح: في RTL عرض آخر سطر هو اللي نحسب بيه، مش left.
+            textDirection: TextDirection.rtl,
+            maxLines: maxLines,
+            textAlign: TextAlign.start,
+            textScaler: scaler,
+          )..layout(maxWidth: avail);
+          final List<LineMetrics> metrics = tp.computeLineMetrics();
+          for (final LineMetrics m in metrics) {
+            lastLine = m.width;
+            if (m.width > widest) widest = m.width;
+          }
+          textH = tp.height;
+        }
+        // عرض الفقاعة على قد النص نفسه: أوسع سطر، أو (آخر سطر + المسافة +
+        // الميتا) لو الميتا تقدر تقف جنب آخر كلمة. لو مش بتقدر، العرض
+        // بيبقى أوسع سطر والميتا بتنزل سطر لوحدها.
+        double full = avail;
+        bool sharesLastLine = false;
+        if (avail.isFinite && avail > 0) {
+          // الميتا بتقدر تقف جنب آخر كلمة؟
+          final double inline = lastLine + metaGap + metaW;
+          if (inline <= avail) {
+            sharesLastLine = true;
+            full = inline > widest ? inline : widest;
+          } else {
+            full = widest;
+          }
+          if (full > avail) full = avail;
+          if (full < 1) full = avail;
+        }
+        final double height = full.isFinite && full > 0
+            ? (sharesLastLine ? textH : textH + metaStackGap + metaH)
+            : textH;
+        return SizedBox(
+          width: full.isFinite ? full : null,
+          height: full.isFinite && height > 0 ? height : null,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: <Widget>[
+              PositionedDirectional(
+                start: 0,
+                end: 0,
+                top: 0,
+                child: Text(
+                  text,
+                  style: style,
+                  maxLines: maxLines,
+                  overflow: overflow,
+                  textAlign: TextAlign.start,
+                ),
+              ),
+              PositionedDirectional(
+                end: 0,
+                bottom: 0,
+                child: _meta(message, mine: mine),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+    if (!long) return body;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        body,
+        GestureDetector(
+          onTap: () => setState(() {
+            if (expanded) {
+              _expandedMessages.remove(message.id);
+            } else {
+              _expandedMessages.add(message.id);
+            }
+          }),
+          child: Padding(
+            padding: const EdgeInsets.only(top: Space.u2),
+            child: Text(
+              expanded ? 'اقرأ أقل' : 'اقرأ المزيد',
+              style: TextStyle(
+                fontSize: 12, // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+                fontWeight: FontWeight.w600,
+                color: mine ? c.quoteOutBar : c.quoteInBar,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// الفقاعة: مفيش حدود خالص — الفصل بيحصل باللون والظل الخفيف، والزاوية
+  /// اللي عليها «الذيل» (4) هي العليا من ناحية المرسل، والباقي 16.
+  Widget _bubble(
+    ChatMessage message, {
+    bool firstInGroup = true,
+    bool lastInGroup = true,
+    double gapBefore = Sizes.messageGapDifferentSender,
+  }) {
+    final c = AppChatColors.of(context);
+    final mine = message.senderId == widget.me.id;
+    final showName = widget.chat.isGroup && !mine;
+    final hasReactions = _reactions[message.id]?.counts.isNotEmpty ?? false;
+    final highlighted = _highlightedMessageId == message.id;
+    // من غير ذيل: كل الحواف بنفس الاستدارة (زي تيليجرام).
+    final isMedia = message.isImage ||
+        message.isFile ||
+        message.isVoice ||
+        message.isSticker;
+
+    // سحب على الرسالة = رد عليها، زي واتساب: الفقاعة بتتحرك مع الصباع
+    // وأيقونة الرد بتكبر، واللمسي الخفيف عند الحد (SwipeToReply).
+    return Align(
+      // جهة الفقاعة من المواصفة: الصادر عند start (يمين في RTL) والوارد عند
+      // end. التحكم في _ChatBubbleSide.outgoingAtStart.
+      alignment: (mine == _ChatBubbleSide.outgoingAtStart)
+          ? AlignmentDirectional.centerStart
+          : AlignmentDirectional.centerEnd,
+      child: BubbleEnter(
+        key: ValueKey<String>('enter-${message.id}'),
+        fresh: _fresh.containsKey(message.id),
+        outgoing: mine,
+        delay: _fresh[message.id] ?? Duration.zero,
+        child: SwipeToReply(
+        enabled: !message.isLocal && !_collapsing.contains(message.id),
+        onReply: () => setState(() => _replyingTo = message),
+        child: MaybeCollapseAway(
+          collapsing: _collapsing.contains(message.id),
+          child: GestureDetector(
+        // الضغط المطول بيفتح القائمة زي الأول (رد/تفاعل/نسخ سريع)،
+        // والتحديد المتعدد من أول عنصر فيها — عشان ما نخسّرش الأفعال
+        // السريعة اللي بتتعمل كل يوم.
+        onLongPress: message.isLocal
+            ? () => _localMessageMenu(message)
+            : () => _openMessageMenu(message),
+        // على الويب/الديسكتوب: كليك يمين يفتح نفس القائمة، والضغط
+        // المطول بيفضل للموبايل.
+        onSecondaryTap: message.isLocal
+            ? () => _localMessageMenu(message)
+            : () => _openMessageMenu(message),
+        onTap: message.localStatus == MessageStatus.failed
+            ? () => _retryOutgoing(message)
+            : _selection.isEmpty
+                ? null
+                : () => setState(() {
+                      if (!_selection.remove(message.id)) {
+                        _selection.add(message.id);
+                      }
+                    }),
+        child: Container(
+          key: _bubbleKeys.putIfAbsent(message.id, () => GlobalKey()),
+          margin: EdgeInsetsDirectional.only(
+            start: context.spacing.md,
+            end: context.spacing.md,
+            top: gapBefore,
+          ),
+          // حشوة أوسع شوية من قبل: الخط العربي المشحون أكبر من خط النظام،
+          // والنص كان قريب من حواف الفقاعة.
+          // الحشوة 4 عشان بلوك الرد يبقى على 4dp من حرف الفقاعة زي
+          // واتساب؛ النص نفسه بياخد 5 كمان جوه (شوف الـPadding تحت)،
+          // فالمجموع 9 زي الأول.
+          padding: const EdgeInsetsDirectional.only( // design-lint: ok (حشوة الفقاعة 4dp)
+            start: 4, // design-lint: ok (حشوة الفقاعة 4 عشان بلوك الرد يبعد 4)
+            end: 4, // design-lint: ok (حشوة الفقاعة 4 عشان بلوك الرد يبعد 4)
+            top: 6, // design-lint: ok (حشوة الفقاعة الرأسية)
+            bottom: 7, // design-lint: ok (حشوة الفقاعة الرأسية)
+          ),
+          constraints: BoxConstraints(
+            // نسبة من العرض بسقف مطلق: على 1280 كانت النسبة بتطلع فقاعة
+            // 1010px لصورة 220px، يعني ~780px فراغ أخضر.
+            // المواصفة: نسبة 0.78 وبسقف bubbleMaxWidthWide 520 على الويب.
+            // التوكنز عندها السقف 320، والمواصفة 520 — فالسقف هنا محلي
+            // ومذكور في التقرير لحد ما جدول ٤ يتحدّث.
+            maxWidth: (MediaQuery.of(context).size.width *
+                    Sizes.messageMaxWidthFraction)
+                .clamp(0.0, _bubbleMaxWidthWide),
+          ),
+          decoration: BoxDecoration(
+            color: mine ? c.outgoingBubble : c.incomingBubble,
+            // زاوية علوية «مدببة» من ناحية المرسل (4) والباقي 12.
+            // المواصفة: 18 لكل الزوايا ما عدا الزاوية السفلية من ناحية
+            // المرسل (bubbleTail 4) — الصادر على ناحية النهاية، والوارد
+            // على ناحية البداية.
+            borderRadius: BorderRadiusDirectional.only(
+              topStart: Radius.circular(Radii.r18),
+              topEnd: Radius.circular(Radii.r18),
+              bottomStart: Radius.circular(
+                (mine == _ChatBubbleSide.outgoingAtStart)
+                    ? context.radii.bubbleTail
+                    : Radii.r18,
+              ),
+              bottomEnd: Radius.circular(
+                (mine == _ChatBubbleSide.outgoingAtStart)
+                    ? Radii.r18
+                    : context.radii.bubbleTail,
+              ),
+            ),
+            // التحديد بعد البحث: حلقة لونية بدل حد بيغيّر مقاس الفقاعة.
+            // الصادر من غير ظل: لونه بيفصله. الوارد بس هو اللي عليه ظل خفيف.
+            boxShadow: highlighted
+                ? <BoxShadow>[
+                    BoxShadow(color: c.statusRead, spreadRadius: Sizes.ringSpread),
+                  ]
+                : (mine ? const <BoxShadow>[] : c.bubbleShadow),
+          ),
+          child: CustomPaint(
+            // الذيل لأول/آخر فقاعة بالمجموعة بس، زي المواصفة.
+            foregroundPainter: (firstInGroup || lastInGroup)
+                ? _BubbleTailPainter(
+                    color: mine ? c.outgoingBubble : c.incomingBubble,
+                    mine: mine,
+                    direction: Directionality.of(context),
+                    insetStart: 4,
+                    insetEnd: 4,
+                    insetBottom: 7,
+                  )
+                : null,
+            child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              if (showName)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: Space.u3),
+                  child: Text(
+                    widget.chat.nameOf(message.senderId),
+                    style: TextStyle(
+                      fontSize: ChatTypography.senderSize, // design-lint: ok
+                      fontWeight: FontWeight.w600,
+                      color: _senderColor(c, message.senderId),
+                    ),
+                  ),
+                ),
+              if (message.replyTo != null) _replyQuote(message),
+              if (message.isForwarded)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: Space.u3),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Icon(
+                        Icons.forward_rounded,
+                        textDirection: TextDirection.rtl,
+                        size: 13,
+                        color: context.colors.textSecondary,
+                      ),
+                      const SizedBox(width: Space.u4),
+                      Text(
+                        'تم التحويل',
+                        style: TextStyle(
+                          fontSize: 11, // design-lint: ok — حجم شارة صغيرة مش من مقياس النص
+                          fontStyle: FontStyle.italic,
+                          color: context.colors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              Padding(
+                padding: const EdgeInsetsDirectional.symmetric(horizontal: 5), // design-lint: ok (حشوة النص 5 + 4 = 9)
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+              // التصنيف الحقيقي: أي صف معاه pack_id هو ملصق، حتى لو نوعه
+              // في الداتابيز 'voice' — ده صف خربان، ومكانه مش زرار تشغيل.
+              if (message.isSticker || message.stickerPackId != null)
+                _stickerBubble(message),
+              if (message.isImage) _imageBubble(message),
+              // الفيديو بياخد الفقاعة قبل الملف: نوعه 'file' بس الـ mime
+              // بيقول إنه فيديو، وليه مشغل بدل أيقونة مرفق.
+              if (message.isVideo)
+                VideoBubble(
+                  message: message,
+                  // لو النسخة اللي في الواجهة ناقصة، الفقاعة بتجيب الصف
+                  // الحقيقي من الداتابيز بدل ما تعرض «جرّب تاني».
+                  resolveMessage: () => widget.repository.fetchMessage(
+                    chatId: widget.chat.id,
+                    messageId: message.id,
+                  ),
+                ),
+              if (message.isFile && !message.isVideo) _fileBubble(message),
+              if (message.isVoice) _voiceBubble(message),
+              if (!isMedia) ...<Widget>[
+                _messageText(message, mine: mine),
+                // كارت معاينة اللينك تحت النص (لينك واحد بس، ومفيش حاجة لو
+                // مفيش معاينة).
+                MessageLinkPreview(text: message.content),
+              ],
+              // سطر صغير جوه الفقاعة يقول الصورة اتبعتت بحجم كام والتوفير
+              // الحقيقي — بدل شيت تأكيد قبل كل إرسال.
+              if (_imageSizeNote(message, mine: mine) case final note?) note,
+              if (isMedia)
+                Padding(
+                  padding: const EdgeInsets.only(top: Space.u2),
+                  child: Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    // widthFactor: من غيره الـAlign بياخد أقصى عرض متاح،
+                    // ففقاعة صورة 220 كانت بتتفرّد 320 وفاضل 100px فاضي.
+                    widthFactor: 1,
+                    child: _meta(message, mine: mine),
+                  ),
+                ),
+              if (hasReactions)
+                Padding(
+                  padding: const EdgeInsets.only(top: Space.u4),
+                  child: Wrap(
+                    spacing: 4,
+                    children: _reactions[message.id]!.counts.entries.map((e) {
+                      final selected = _reactions[message.id]?.mine == e.key;
+                      // الشريحة بتنبض لما تظهر أو يتغير عددها (popCurve).
+                      return TweenAnimationBuilder<double>(
+                        key: ValueKey<String>(
+                          'reaction-${e.key}-${e.value}-$selected',
+                        ),
+                        tween: Tween<double>(begin: 0.6, end: 1),
+                        duration: context.motion.normal,
+                        curve: context.motion.popCurve,
+                        builder: (context, scale, child) => Transform.scale(
+                          scale: scale,
+                          child: child,
+                        ),
+                        child: GestureDetector(
+                        onTap: () => _react(message, e.key),
+                        onLongPress: () => _showReactors(message, e.key),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: Space.u8,
+                            vertical: Space.u1,
+                          ),
+                          decoration: BoxDecoration(
+                            color:
+                                selected ? c.reactionSelectedBg : c.reactionBg,
+                            borderRadius: BorderRadius.circular(Radii.pill),
+                            border: Border.all(
+                              color: selected
+                                  ? c.reactionSelectedBorder
+                                  : c.reactionBorder,
+                            ),
+                          ),
+                          child: Text(
+                            '${e.key} ${e.value}',
+                            style: TextStyle(
+                              fontSize: 12, // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+                              fontWeight: FontWeight.w600,
+                              height: 1.1,
+                              color: selected
+                                  ? c.reactionSelectedText
+                                  : c.reactionText,
+                            ),
+                          ),
+                        ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          ),
+        ),
+      ),
+      ),
+      ),
+      ),
+    );
+  }
+
+  /// الفراغ الجانبي اللي بيوسّط عمود المحادثة على الشاشات العريضة.
+  /// أقصى عرض للعمود 800؛ أقل من كده مفيش فراغ.
+  double _sideInset(BuildContext context) {
+    const maxColumn = Layout.maxWidthChat;
+    final width = MediaQuery.sizeOf(context).width;
+    return width <= maxColumn ? 0 : (width - maxColumn) / 2;
+  }
+
+  Future<void> _startRecording() async {
+    // إذن الميكروفون بيتطلب لحظة التسجيل، ومعاه شرح قصير أول مرة.
+    final permission = await askForPermission(
+      context,
+      AppPermission.microphone,
+    );
+    if (!mounted) return;
+    if (permission == PermissionOutcome.denied ||
+        permission == PermissionOutcome.blocked) {
+      final blocked = permission == PermissionOutcome.blocked;
+      _toast(
+        'محتاج إذن الميكروفون عشان تسجل',
+        actionLabel: blocked ? 'الإعدادات' : null,
+        onAction: blocked
+            ? () => PermissionService.instance.openSettings()
+            : null,
+      );
+      return;
+    }
+    final result = await VoiceService.instance.startDetailed();
+    if (!mounted) return;
+    if (result != VoiceStartResult.ok) {
+      // أي ضغطة لازم يكون ليها رد فعل: قبل كده فشل getUserMedia (مفيش
+      // ميك / الإذن مرفوض / الميك مشغول) كان بيعدي من غير أي رسالة.
+      if (result == VoiceStartResult.unsupported) {
+        setState(() => _voiceUnsupported = true);
+      }
+      _voiceProblem(result);
+      return;
+    }
+    setState(() {
+      _recording = true;
+      _recSeconds = 0;
+    });
+    _recTimer?.cancel();
+    _recTimer = Timer.periodic(const Duration(seconds: 1), (_) { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+      if (!mounted) return;
+      setState(() => _recSeconds++);
+      // سقف ١٠ دقايق: أطول تسجيل ≈ 4.8 ميجا، تحت حد الباكت بمساحة،
+      // والتسجيل بيتوقف لوحده وبيروح للطابور زي أي رسالة.
+      if (_recSeconds >= VoiceService.maxRecording.inSeconds) {
+        _toast('التسجيل طويل — وقفناه عند ١٠ دقايق');
+        unawaited(_finishRecording());
+      }
+    });
+  }
+
+  Future<void> _cancelRecording() async {
+    _recTimer?.cancel();
+    _recTimer = null;
+    await VoiceService.instance.cancel();
+    if (!mounted) return;
+    setState(() {
+      _recording = false;
+      _recSeconds = 0;
+    });
+  }
+
+  /// رسالة واضحة حسب سبب فشل بدء التسجيل.
+  void _voiceProblem(VoiceStartResult result) {
+    final message = switch (result) {
+      VoiceStartResult.noDevice => 'مفيش ميك متاح على الجهاز',
+      VoiceStartResult.denied =>
+        'الإذن مرفوض — افتح إعدادات المتصفح واسمح بالميك',
+      VoiceStartResult.busy => 'الميك مشغول بتطبيق تاني',
+      VoiceStartResult.unsupported => 'التسجيل مش مدعوم في المتصفح ده',
+      VoiceStartResult.failed => 'مش قادر أبدأ التسجيل — جرّب تاني',
+      VoiceStartResult.ok => '',
+    };
+    if (message.isEmpty) return;
+    final canOpenSettings = result == VoiceStartResult.denied && !kIsWeb;
+    _toast(
+      message,
+      actionLabel: canOpenSettings ? 'الإعدادات' : null,
+      onAction: canOpenSettings
+          ? () => PermissionService.instance.openSettings()
+          : null,
+    );
+  }
+
+  Future<void> _finishRecording() async {
+    _recTimer?.cancel();
+    _recTimer = null;
+    final clip = await VoiceService.instance.stop();
+    if (!mounted) return;
+    setState(() {
+      _recording = false;
+      _recSeconds = 0;
+    });
+    if (clip == null) {
+      _toast('التسجيل قصير أوي — جرّب تاني');
+      return;
+    }
+    await _sendVoice(clip);
+  }
+
+  Future<void> _sendVoice(RecordedVoice clip) async {
+    if (_sendingVoice) return;
+    setState(() => _sendingVoice = true);
+    _beginUpload('الرسالة الصوتية', () => _sendVoice(clip));
+    // على الويب التسجيل بيبقى بايتس في الذاكرة (مفيش ملف)، وعلى الموبايل
+    // ملف في الكاش. الاتنين بيروحوا لنفس مسار الرفع.
+    final bytes = clip.bytes;
+    final file = clip.file;
+    final media = bytes != null
+        ? PickedMedia.fromBytes(
+            bytes: bytes,
+            name: clip.name,
+            mime: clip.mime,
+          )
+        : PickedMedia(
+            file: file!,
+            name: clip.name,
+            mime: clip.mime,
+            size: clip.size,
+          );
+    try {
+      final path = await MediaService.instance.upload(
+        chatId: widget.chat.id,
+        uid: widget.me.id,
+        media: media,
+        onProgress: _onUploadProgress,
+      );
+      final sent = await widget.repository.sendMessage(
+        chatId: widget.chat.id,
+        senderId: widget.me.id,
+        text: '',
+        type: 'voice',
+        metadata: {
+          ...media.toMetadata(path),
+          'duration': clip.duration.inSeconds,
+        },
+        replyTo: _replyingTo?.id,
+      );
+      if (!mounted) return;
+      _endUpload();
+      if (sent != null) {
+        setState(() {
+          _bySeq[sent.seq] = sent;
+          _replyingTo = null;
+        });
+        unawaited(_refreshCeilings());
+        await _discardTempAfterSend(file);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      if (MediaService.isPermanentUploadError(e)) {
+        _dismissUpload();
+        _toast(MediaService.permanentUploadMessage(e));
+        return;
+      }
+      if (isOfflineError(e) && file != null) {
+        _dismissUpload();
+        await _queueMedia(
+          file: file,
+          name: clip.name,
+          mime: clip.mime,
+          size: clip.size,
+          isImage: false,
+          text: '',
+          type: 'voice',
+          replyTo: _replyingTo?.id,
+          extra: <String, dynamic>{'duration': clip.duration.inSeconds},
+        );
+      } else {
+        // على الويب مفيش ملف يتحفظ في الطابور، فبنعرض إعادة المحاولة.
+        _failUpload('فشل رفع الرسالة الصوتية — ${AuthService.arabicError(e)}');
+      }
+    } finally {
+      if (mounted) setState(() => _sendingVoice = false);
+    }
+  }
+
+  Future<void> _toggleVoice(ChatMessage message) async {
+    final path = message.attachmentPath;
+    if (path == null) return;
+    // الفويس بيتشغّل من الملف المحلي: أول مرة بيتنزّل، وبعدها فوري بدون نت.
+    final file = await MediaCache.instance.get(path);
+    String? url = file?.path;
+    if (url == null && kIsWeb) {
+      // على الويب مفيش ملفات على القرص (dart:io مش موجود)، فبنشغّل اللينك
+      // الموقّع مباشرة. قبل كده الفويس على الويب كان بيقول «مش موجود على
+      // السيرفر» والملف موجود فعلًا.
+      final signed = await MediaService.instance.signedUrl(path);
+      if (signed != null && signed.isNotEmpty) url = signed;
+    }
+    if (url == null) {
+      // فشل صامت = المستخدم بيدوس ومفيش أي رد. لازم يعرف إن الملف مش
+      // موجود على التخزين مش إن الزرار بايظ.
+      if (mounted) _toast('الملف الصوتي مش موجود على السيرفر');
+      return;
+    }
+    if (!mounted) return;
+    final direct = kIsWeb && file == null;
+    if (_playingVoiceUrl == url && VoiceService.instance.isPlaying) {
+      await VoiceService.instance.stopPlayback();
+      if (mounted) setState(() => _playingVoiceUrl = null);
+      return;
+    }
+    setState(() => _playingVoiceUrl = url);
+    if (direct) {
+      await VoiceService.instance.play(url);
+    } else {
+      await VoiceService.instance.playFile(url);
+    }
+    // لما الأغنية تخلص، الزر يرجع لحالته
+    await Future<void>.delayed(const Duration(milliseconds: 200)); // design-lint: ok (مؤقت أو مهلة، مش حركة)
+    if (!mounted) return;
+    if (!VoiceService.instance.isPlaying && _playingVoiceUrl == url) {
+      setState(() => _playingVoiceUrl = null);
+    }
+  }
+
+  /// «1x» و«1.5x» و«2x» — زي واتساب، من غير «2.0x».
+  String _speedLabel(double speed) {
+    if (speed == speed.roundToDouble()) return '${Ar.number(speed.round())}x';
+    return '${Ar.digits(speed.toStringAsFixed(1))}x';
+  }
+
+  String _durationLabel(int seconds) {
+    final m = seconds ~/ 60;
+    final sec = seconds % 60;
+    return Ar.digits('$m:${sec.toString().padLeft(2, '0')}');
+  }
+
+  /// امتدادات الصوت المعروفة. رسالة نوعها voice ومسارها مش صوت = صف
+  /// خربان، ومكانه مش زرار تشغيل بيرجع 400.
+  static const Set<String> _audioExtensions = <String>{
+    'mp3',
+    'm4a',
+    'aac',
+    'ogg',
+    'opus',
+    'wav',
+    'webm',
+  };
+
+  static bool _looksLikeAudio(String path) {
+    final clean = path.split('?').first;
+    final dot = clean.lastIndexOf('.');
+    if (dot < 0 || dot == clean.length - 1) return false;
+    return _audioExtensions.contains(clean.substring(dot + 1).toLowerCase());
+  }
+
+  Widget _voiceBubble(ChatMessage message) {
+    if (message.mediaExpired) {
+      return _expiredMedia(
+        'الرسالة الصوتية دي اتشالت لتوفير المساحة',
+        Icons.volume_off_outlined,
+      );
+    }
+    final path = message.attachmentPath;
+    // نوع الرسالة في الداتابيز 'voice' بس الملف مش صوت (ملصق أو صورة
+    // اتحفظوا بالنوع الغلط). زرار التشغيل هنا كنترول مالوش وجود — بياخد
+    // 400 NoSuchKey ويفضل صامت.
+    if (path == null || !_looksLikeAudio(path)) {
+      return _expiredMedia(
+        'المرفق ده مش صوت — مفيش حاجة تتشغّل',
+        Icons.volume_off_outlined,
+      );
+    }
+    final playing = _playingVoiceUrl != null &&
+        _playingVoiceUrl!.contains(path.split('/').last);
+    final total = message.voiceSeconds > 0
+        ? Duration(seconds: message.voiceSeconds) // design-lint: ok
+        : (VoiceService.instance.duration ?? Duration.zero);
+
+    return InkWell(
+      onTap: () => _toggleVoice(message),
+      borderRadius: BorderRadius.circular(context.radii.pill),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: Space.u2),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              height: 34,
+              width: 34,
+              decoration: BoxDecoration(
+                color: context.colors.selectedRowBg,
+                shape: BoxShape.circle,
+              ),
+              child: Icon(
+                playing ? Icons.stop_rounded : Icons.play_arrow_rounded,
+                size: 22,
+                color: context.colors.primary,
+              ),
+            ),
+            const SizedBox(width: Space.u10),
+            if (playing && _playingVoiceUrl != null)
+              StreamBuilder<Duration>(
+                stream: VoiceService.instance.positionStream,
+                builder: (context, snapshot) {
+                  final position = snapshot.data ?? Duration.zero;
+                  return VoiceWaveform(
+                    path: _playingVoiceUrl!,
+                    position: position,
+                    total: total,
+                    onSeek: (target) => VoiceService.instance.seekTo(target),
+                  );
+                },
+              )
+            else
+              Icon(
+                Icons.graphic_eq_rounded,
+                size: 18,
+                color: context.colors.textSecondary,
+              ),
+            const SizedBox(width: Space.u6),
+            Text(
+              playing
+                  ? _durationLabel(VoiceService.instance.position.inSeconds)
+                  : _durationLabel(message.voiceSeconds),
+              style: context.typography.meta.copyWith(color: context.colors.textPrimary),
+            ),
+            if (playing) ...<Widget>[
+              SizedBox(width: context.spacing.sm),
+              GestureDetector(
+                onTap: () async {
+                  final current = VoiceService.instance.speed;
+                  final index = VoiceService.speeds.indexOf(current);
+                  final next = VoiceService
+                      .speeds[(index + 1) % VoiceService.speeds.length];
+                  await VoiceService.instance.setSpeed(next);
+                  if (mounted) setState(() {});
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: Space.u6,
+                    vertical: Space.u1,
+                  ),
+                  decoration: BoxDecoration(
+                    color: context.colors.card,
+                    borderRadius: BorderRadius.circular(context.radii.pill),
+                  ),
+                  child: Text(
+                    _speedLabel(VoiceService.instance.speed),
+                    style: context.typography.meta.copyWith(color: context.colors.primary),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _recordingBar() {
+    final c = AppChatColors.of(context);
+    return Container(
+      color: c.inputBarBg,
+      padding: const EdgeInsets.fromLTRB(Space.u8, Space.u6, Space.u8, Space.u8),
+      child: SafeArea(
+        top: false,
+        child: Row(
+          children: [
+            IconButton(
+              tooltip: 'إلغاء',
+              onPressed: _cancelRecording,
+              icon: const Icon(Icons.close_rounded),
+              color: context.colors.danger,
+            ),
+            Expanded(
+              child: Container(
+                height: 44,
+                padding: EdgeInsets.symmetric(horizontal: context.spacing.lg),
+                decoration: BoxDecoration(
+                  color: c.inputFieldBg,
+                  borderRadius: BorderRadius.circular(context.radii.lg),
+                  border: Border.all(color: context.colors.danger.withValues(alpha: Opacities.a35)),
+                ),
+                child: Row(
+                  children: [
+                    // النقطة بتنوّر وتطفي طول التسجيل (صف ١٨).
+                    PulseDot(
+                      child: Icon(
+                        Icons.fiber_manual_record,
+                        size: 12,
+                        color: context.colors.danger,
+                      ),
+                    ),
+                    SizedBox(width: context.spacing.sm),
+                    Text(
+                      'بنسجل ${_durationLabel(_recSeconds)}',
+                      style: context.typography.button.copyWith(color: context.colors.textPrimary),
+                    ),
+                    const Spacer(),
+                    // النص من نفس السقف اللي المؤقّت بيستخدمه، مش رقم
+                    // مكتوب بالإيد بيتنسى لما السقف يتغيّر.
+                    Text(
+                      '${Ar.number(VoiceService.maxRecording.inMinutes)} دقايق بالكتير',
+                      style: context.typography.meta,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            SizedBox(width: context.spacing.sm),
+            SizedBox(
+              height: 48,
+              width: 48,
+              child: ElevatedButton(
+                onPressed: _sendingVoice ? null : _finishRecording,
+                style: ElevatedButton.styleFrom(
+                  padding: EdgeInsets.zero,
+                  shape: const CircleBorder(),
+                  minimumSize: const Size(48, 48),
+                ),
+                child: _sendingVoice
+                    ? SizedBox(
+                        height: 18,
+                        width: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: context.colors.surface,
+                        ),
+                      )
+                    : const Icon(Icons.send_rounded, size: 22,
+                        textDirection: TextDirection.rtl),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// شريط تجهيز الفيديو: «بنجهّز الفيديو… ٤٠٪».
+  ///
+  /// الضغط بياخد وقت على فيديو كبير، والمستخدم لازم يعرف إن فيه شغل جاري
+  /// مش إن التطبيق اتعلّق. النسبة بتتحرك مع تقدم البلاجن.
+  Widget _videoJobBar() {
+    final label = _videoJobLabel;
+    if (label == null) return const SizedBox.shrink();
+    final progress = (_videoJobProgress ?? 0).clamp(0.0, 1.0);
+    final percent = (progress * 100).round();
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.only(
+        right: Space.u20,
+        left: Space.u20,
+        bottom: context.spacing.xs,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(Icons.movie_filter_outlined,
+                  size: 14, color: context.colors.primary),
+              const SizedBox(width: Space.u6),
+              Expanded(
+                child: Text(
+                  '$label ${Ar.number(percent)}٪',
+                  style: context.typography.meta.copyWith(color: context.colors.textSecondary),
+                ),
+              ),
+            ],
+          ),
+          SizedBox(height: context.spacing.xs),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(context.radii.pill),
+            child: LinearProgressIndicator(
+              value: progress <= 0 ? null : progress,
+              minHeight: 3,
+              backgroundColor: context.colors.card,
+              valueColor:
+                  AlwaysStoppedAnimation<Color>(context.colors.primary),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// بداية رفع: نسبة صفر، مفيش خطأ، وإعادة المحاولة متسجّلة.
+  void _beginUpload(String label, Future<void> Function() retry) {
+    if (!mounted) return;
+    setState(() {
+      _uploadLabel = label;
+      _uploadProgress = 0;
+      _uploadError = null;
+      _uploadRetry = retry;
+    });
+  }
+
+  /// رفع ناجح: الشريط يختفي.
+  void _endUpload() {
+    if (!mounted) return;
+    setState(() {
+      _uploadLabel = '';
+      _uploadProgress = null;
+      _uploadError = null;
+      _uploadRetry = null;
+    });
+  }
+
+  /// فشل رفع: الشريط بيفضل مكانه بزرار «إعادة المحاولة».
+  void _failUpload(String message) {
+    if (!mounted) return;
+    setState(() {
+      _uploadProgress = null;
+      _uploadError = message;
+    });
+  }
+
+  /// إغلاق شريط الرفع الفاشل من غير إعادة محاولة.
+  void _dismissUpload() {
+    if (!mounted) return;
+    setState(() {
+      _uploadLabel = '';
+      _uploadProgress = null;
+      _uploadError = null;
+      _uploadRetry = null;
+    });
+  }
+
+  void _onUploadProgress(double value) {
+    if (!mounted) return;
+    setState(() => _uploadProgress = value.clamp(0.0, 1.0));
+  }
+
+  Future<void> _retryUpload() async {
+    final retry = _uploadRetry;
+    if (retry == null) return;
+    setState(() {
+      _uploadError = null;
+      _uploadProgress = 0;
+    });
+    await retry();
+  }
+
+  /// شريط الرفع: نسبة مئوية حقيقية، وعند الفشل زرار «إعادة المحاولة».
+  ///
+  /// السبينر القديم كان بيلف من غير ما يقول أي حاجة: مش عارف الملف بيتحرّك
+  /// ولا واقف، وما كانش فيه طريق يجرّب تاني غير إنك تختار الملف من الأول.
+  Widget _uploadBar() {
+    final error = _uploadError;
+    final progress = _uploadProgress;
+    if (error == null && progress == null) return const SizedBox.shrink();
+    final percent = ((progress ?? 0) * 100).clamp(0, 100).round();
+    final failed = error != null;
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.only(
+        right: Space.u20,
+        left: Space.u20,
+        bottom: context.spacing.xs,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(
+                failed ? Icons.error_outline : Icons.cloud_upload_outlined,
+                size: 14,
+                color: failed ? context.colors.danger : context.colors.primary,
+              ),
+              const SizedBox(width: Space.u6),
+              Expanded(
+                child: Text(
+                  failed ? error : 'بنرفع $_uploadLabel… ${Ar.number(percent)}٪',
+                  style: context.typography.meta.copyWith(
+                    color: failed
+                        ? context.colors.danger
+                        : context.colors.textSecondary,
+                  ),
+                ),
+              ),
+              if (failed && _uploadRetry != null)
+                TextButton(
+                  onPressed: _retryUpload,
+                  child: const Text('إعادة المحاولة'),
+                ),
+              if (failed)
+                IconButton(
+                  tooltip: 'إغلاق',
+                  iconSize: 18,
+                  onPressed: _dismissUpload,
+                  icon: const Icon(Icons.close_rounded),
+                ),
+            ],
+          ),
+          if (!failed) ...<Widget>[
+            SizedBox(height: context.spacing.xs),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(context.radii.pill),
+              child: LinearProgressIndicator(
+                value: (progress ?? 0) <= 0 ? null : progress,
+                minHeight: 3,
+                backgroundColor: context.colors.card,
+                valueColor:
+                    AlwaysStoppedAnimation<Color>(context.colors.primary),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// بانر ثابت فوق الكومبوزر: مفيش نت / رسايل مستنية.
+  ///
+  /// قبل كده كان توست بيختفي بعد ثانيتين ومفيش أي أثر باقي، والمستخدم
+  /// مكنش عارف هو offline ولا الرسالة ضاعت. البانر مربوط بعدد الطابور
+  /// الحقيقي وبيختفي أول ما الطابور يفضى.
+  Widget _outboxBar() {
+    final offline = !_online;
+    final pending = _outboxCount;
+    final failed = _outboxFailed;
+    if (!offline && pending <= 0 && failed <= 0) {
+      return const SizedBox.shrink();
+    }
+    return OutboxBar(
+      failed: _outboxFailed,
+      pending: _outboxCount,
+      onRetry: _retryFailedOutbox,
+      onRetryPending: _retryOutboxNow,
+    );
+  }
+
+  /// "جرّب تاني" اليدوي: بيصفّر الباك أوف ويحاول على طول.
+  Future<void> _retryOutboxNow() async {
+    if (!NetworkStatus.instance.isOnline) {
+      _toast('لسه مفيش نت — أول ما يرجع هتتبعت لوحدها');
+    }
+    await Outbox.instance.makeDue(widget.chat.id);
+    await _flushOutbox();
+  }
+
+  /// بعد رجوع الشبكة: تصفير الباك أوف ثم محاولة فورية.
+  Future<void> _flushAfterReconnect() async {
+    await Outbox.instance.makeDue(widget.chat.id);
+    if (!mounted) return;
+    await _flushOutbox();
+  }
+
+  /// بيرجّع الرسايل المرفوضة لمحاولة جديدة، وبعدها بيفرّغ الطابور.
+  Future<void> _retryFailedOutbox() async {
+    final count = await Outbox.instance.retryFailed(widget.chat.id);
+    if (!mounted) return;
+    if (count == 0) {
+      _toast('مفيش رسايل مرفوضة');
+      return;
+    }
+    await _flushOutbox();
+  }
+
+  /// فاصل "رسايل جديدة" — زي واتساب.
+  Widget _unreadDivider() {
+    return Padding(
+      padding: EdgeInsets.symmetric(vertical: context.spacing.sm),
+      child: Row(
+        children: <Widget>[
+          Expanded(
+              child: Divider(color: context.colors.primary.withValues(alpha: Opacities.a45), height: 1)),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: Space.u10),
+            child: Text(
+              'رسايل جديدة',
+              style: context.typography.meta.copyWith(color: context.colors.primary),
+            ),
+          ),
+          Expanded(
+              child: Divider(color: context.colors.primary.withValues(alpha: Opacities.a45), height: 1)),
+        ],
+      ),
+    );
+  }
+
+  Widget _typingBar() {
+    final c = AppChatColors.of(context);
+    final names = _typingNames;
+    if (names.isEmpty) return const SizedBox.shrink();
+    final text = names.length == 1
+        ? '${names.first} بيكتب…'
+        : '${Ar.number(names.length)} بيكتبوا…';
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.only(
+        right: Space.u20,
+        left: Space.u20,
+        bottom: context.spacing.xs,
+      ),
+      child: Text(
+        text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 12, color: c.online), // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+      ),
+    );
+  }
+
+  /// Enter على الويب = إرسال، Shift+Enter = سطر جديد.
+  KeyEventResult _onComposerKey(FocusNode node, KeyEvent event) {
+    if (!widget.enterSends) return KeyEventResult.ignored;
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    final isEnter = key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter;
+    if (!isEnter) return KeyEventResult.ignored;
+    if (HardwareKeyboard.instance.isShiftPressed) {
+      // سطر جديد مقصود: الحقل هيكتبه، والحارس تحت لازم يسيبه.
+      _keepNewline = true;
+      return KeyEventResult.ignored;
+    }
+    if (_input.text.trim().isEmpty) return KeyEventResult.handled;
+    _send();
+    return KeyEventResult.handled;
+  }
+
+  Widget _composerIcon(
+    AppChatColors c,
+    IconData icon,
+    String tooltip,
+    VoidCallback? onTap,
+  ) {
+    return IconButton(
+      tooltip: tooltip,
+      onPressed: onTap,
+      padding: EdgeInsets.zero,
+      constraints: BoxConstraints.tightFor(
+        width: _scaled(context, 34, maxFactor: 1.2).clamp(
+            context.sizes.touchTargetMin, double.infinity),
+        height: _scaled(context, 46, maxFactor: 1.2).clamp(
+            context.sizes.touchTargetMin, double.infinity),
+      ),
+      icon: Icon(icon, size: _scaled(context, 22, maxFactor: 1.2), color: c.inputIcon),
+    );
+  }
+
+  /// الزر الدائري الواحد: مايك والحقل فاضي، ويتحول سهم إرسال في 150ms أول
+  /// ما يكتب حرف.
+  Widget _composerAction(AppChatColors c) {
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: _input,
+      builder: (context, value, _) {
+        final hasText = value.text.trim().isNotEmpty;
+        // أثناء الإرسال الزرار بيفضل «إرسال» معطّل، مش مايك: النص بيتفضى
+        // فورًا عشان الرسالة تظهر، ولو رجع مايك في اللحظة دي أي ضغطة
+        // تانية بتسجّل صوت بدل ما تبعت.
+        final sending = _sendingText;
+        // المواصفة: زر دائري واحد touchTargetMin (48).
+        return SizedBox(
+          width: _scaled(context, Sizes.touchTargetMin, maxFactor: 1.2),
+          height: _scaled(context, Sizes.touchTargetMin, maxFactor: 1.2),
+          child: Material(
+            color: sending ? c.sendBtnBg.withValues(alpha: Opacities.a60) : c.sendBtnBg,
+            shape: const CircleBorder(),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: hasText
+                  ? _send
+                  : (sending || _sendingVoice ? null : _startRecording),
+              child: Center(
+                child: AnimatedSwitcher(
+                  duration: context.motion.fast,
+                  transitionBuilder: (child, anim) => FadeTransition(
+                    opacity: anim,
+                    child: ScaleTransition(scale: anim, child: child),
+                  ),
+                  child: hasText || sending
+                      ? Icon(
+                          Icons.send_rounded,
+                          textDirection: TextDirection.rtl,
+                          semanticLabel: 'إرسال',
+                          key: const ValueKey<String>('send'),
+                          size: _scaled(context, 22, maxFactor: 1.2),
+                          color: c.sendBtnIcon,
+                        )
+                      : Icon(
+                          Icons.mic_rounded,
+                          semanticLabel: 'تسجيل صوتي',
+                          key: const ValueKey<String>('mic'),
+                          size: _scaled(context, 24, maxFactor: 1.2),
+                          // مش مدعوم: الزرار بيفضل ظاهر بلون باهت، والضغط
+                          // بيشرح السبب — بدل ما يبان شغال وهو ميّت.
+                          color: _voiceUnsupported
+                              ? c.sendBtnIcon.withValues(alpha: Opacities.a45)
+                              : c.sendBtnIcon,
+                        ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// شريط الكتابة: حقل كبسولة فيه الإيموجي يمين والمرفقات شمال، وزر دائري
+  /// واحد برّه على الشمال، والشريط بيحترم مساحة الأمان تحت.
+  /// المنشن: لما المستخدم يكتب @ في جروب، بنفتح قايمة أعضاء ونكمّل الاسم.
+  ///
+  /// بيتنادى من onChanged. بيرجع فورًا لو المحادثة مش جروب أو مفيش @ قبل
+  /// المؤشر، فما بيأثرش على الكتابة العادية. القايمة بتتفلتر بالحروف اللي
+  /// بعد @، والاختيار بيكمّل الاسم في مكان الـ@ اللي كتبه.
+  bool _mentionPickerOpen = false;
+
+  Future<void> _maybeOpenMentionPicker(String value) async {
+    if (_mentionPickerOpen || !widget.chat.isGroup) return;
+    final selection = _input.selection;
+    if (!selection.isValid || !selection.isCollapsed) return;
+    final caret = selection.baseOffset;
+    if (caret < 0 || caret > value.length) return;
+
+    final before = value.substring(0, caret);
+    // البحث بعد @ بيقبل عربي كمان: أسماء العرض عربية، فلو حد كتب «@سا»
+    // لازم القايمة تفتح وتفلتر. أسماء المستخدمين نفسها لاتيني، والتحويل
+    // بيحصل عند الاختيار.
+    final match = RegExp(r'(?<![\w@])@([^\s@]{0,32})$').firstMatch(before);
+    if (match == null) return;
+
+    final query = (match.group(1) ?? '').toLowerCase();
+    final candidates = <ChatMemberInfo>[
+      for (final m in widget.chat.members)
+        if (m.userId != widget.me.id)
+          if (query.isEmpty ||
+              m.username.toLowerCase().startsWith(query) ||
+              m.displayName.toLowerCase().contains(query))
+            m,
+    ];
+    if (candidates.isEmpty) return;
+
+    _mentionPickerOpen = true;
+    final picked = await showAppDialog<ChatMemberInfo>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('منشن'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: ListView(
+            shrinkWrap: true,
+            children: <Widget>[
+              for (final m in candidates.take(30))
+                ListTile(
+                  dense: true,
+                  title: Text(
+                    m.displayName.isEmpty ? m.username : m.displayName,
+                  ),
+                  subtitle: Text('@${m.username}'),
+                  onTap: () => Navigator.of(dialogContext).pop(m),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    _mentionPickerOpen = false;
+    if (picked == null || !mounted) return;
+
+    // النص ممكن يكون اتغيّر وقت القايمة مفتوحة (لصق أو حذف): منكتبش على
+    // أساس نص قديم، بنرجع لو المؤشر بقى مش في مكانه.
+    final current = _input.text;
+    if (current.length < caret || !current.startsWith(before)) return;
+    final replaced =
+        current.replaceRange(match.start, caret, '@${picked.username} ');
+    _input.value = TextEditingValue(
+      text: replaced,
+      selection: TextSelection.collapsed(offset: replaced.length),
+    );
+    _saveDraftSoon();
+  }
+
+  Widget _composer() {
+    final c = AppChatColors.of(context);
+    if (!widget.chat.canWrite) {
+      return Container(
+        width: double.infinity,
+        color: c.inputBarBg,
+        padding: EdgeInsets.symmetric(
+          horizontal: Space.u16 + _sideInset(context),
+          vertical: Space.u14,
+        ),
+        child: SafeArea(
+          top: false,
+          child: Text(
+            'انت قارئ في المجموعة دي — تقدر تقرأ بس.',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 13, color: c.secondaryText), // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+          ),
+        ),
+      );
+    }
+
+    if (_recording) {
+      // شريط التسجيل بيتمدّد من ناحية end مع fade (صف ١٧).
+      return TweenAnimationBuilder<double>(
+        key: const ValueKey<String>('recording-bar-in'),
+        tween: Tween<double>(begin: 0, end: 1),
+        duration: context.motion.normal,
+        curve: context.motion.emphasizedCurve,
+        builder: (context, t, child) => Opacity(
+          opacity: t,
+          child: Transform.scale(
+            scaleX: 0.9 + 0.1 * t,
+            alignment: AlignmentDirectional.centerEnd,
+            child: child,
+          ),
+        ),
+        child: _recordingBar(),
+      );
+    }
+
+    return Container(
+      color: c.inputBarBg,
+      // نفس حصر عمود المحادثة: الكومبوزر ما يفضلش مفرود على 1280 والرسايل
+      // فوقه متوسّطة في النص.
+      padding: EdgeInsets.symmetric(
+        horizontal: Space.u16 + _sideInset(context),
+        vertical: Space.u8,
+      ),
+      child: SafeArea(
+        top: false,
+        // كبسولة واحدة: المايك/الإرسال في دايرة 44 على اليمين، الحقل في
+        // النص، والمرفقات والإيموجي على الشمال.
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: <Widget>[
+            Expanded(
+              child: Container(
+          constraints: BoxConstraints(
+            minHeight: _scaled(context, Sizes.sendButton, maxFactor: 1.2),
+          ),
+          decoration: BoxDecoration(
+            color: c.inputFieldBg,
+            borderRadius: BorderRadius.circular(Radii.r24),
+            border: Border.all(color: c.inputFieldBorder),
+          ),
+          padding: const EdgeInsets.all(Space.u4),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: <Widget>[
+              // في RTL أول عنصر = يمين الكبسولة: الإيموجي.
+              _composerIcon(
+                c,
+                Icons.emoji_emotions_outlined,
+                'ملصقات وإيموجي',
+                _openStickerPicker,
+              ),
+                    Expanded(
+                      // على الويب: Enter يبعت وShift+Enter سطر جديد (زي
+                      // واتساب ويب). على الموبايل Enter بيفضل سطر جديد
+                      // لأن الكيبورد هو اللي بيحدد.
+                      //
+                      // CallbackShortcuts مكانش بيلقط الـEnter: حقل متعدد
+                      // السطور بيستهلكه الأول وبيحط سطر جديد، فالرسالة
+                      // مكانتش بتتبعت. Focus على الحقل بياخد المفتاح قبل
+                      // ما يتكتب، والدالة بترجّع handled عشان مفيش سطر
+                      // جديد يتضاف بعد الإرسال.
+                      child: Focus(
+                        onKeyEvent: _onComposerKey,
+                        child: TextField(
+                        controller: _input,
+                        onChanged: (value) {
+                          // حارس تاني لو المتصفح كتب السطر الجديد قبل ما
+                          // يوصلنا المفتاح: نشيله ونبعت بدل ما الفقاعة تبقى
+                          // فاضية بسطر.
+                          if (_keepNewline) {
+                            _keepNewline = false;
+                          } else if (widget.enterSends &&
+                              value.endsWith('\n')) {
+                            final text = value.substring(0, value.length - 1);
+                            _input.value = TextEditingValue(
+                              text: text,
+                              selection: TextSelection.collapsed(
+                                offset: text.length,
+                              ),
+                            );
+                            _send();
+                            return;
+                          }
+                          _signalTyping();
+                          _saveDraftSoon();
+                          unawaited(_maybeOpenMentionPicker(value));
+                        },
+                        minLines: 1,
+                        // المواصفة: الحقل بيطول لحد u140 وبعدها بيتزحلق
+                        // جوّه بدل ما الكومبوزر ياكل الشاشة.
+                        // 6 أسطر ≈ u140 (نص 17 / ارتفاع 1.37): بعدها
+                        // بيتزحلق جوّه الحقل بدل ما الكومبوزر ياكل الشاشة.
+                        maxLines: 6,
+                        textAlign: TextAlign.right,
+                        textInputAction: kIsWeb
+                            ? TextInputAction.done
+                            : TextInputAction.newline,
+                        style: TextStyle(
+                          fontSize: ChatTypography.messageSize, // design-lint: ok
+                          height: ChatTypography.messageHeight,
+                          color: c.incomingText,
+                        ),
+                        decoration: InputDecoration(
+                          // فوق تكبير 1.6 الـhint مش بيدخل في الحقل فبيتقص
+                          // لـ«اكت» — نشيله خالص ونسيب الحقل فاضي، أنضف من
+                          // كلمة مقطوعة.
+                          hintText:
+                              MediaQuery.textScalerOf(context).scale(1) >
+                                  Layout.textScaleCompactThreshold
+                                  ? null
+                                  : 'اكتب رسالة…',
+                          hintMaxLines: 1,
+                          hintStyle: TextStyle(
+                            fontSize: ChatTypography.messageSize + 1, // design-lint: ok
+                            height: ChatTypography.messageHeight,
+                            color: c.secondaryText,
+                          ),
+                          filled: false,
+                          border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
+                          isDense: true,
+                          contentPadding:
+                              const EdgeInsets.symmetric(vertical: Space.u13),
+                        ),
+                        ),
+                      ),
+                    ),
+              _composerIcon(
+                c,
+                Icons.attach_file_rounded,
+                'مرفقات',
+                _sendingMedia ? null : _showAttachSheet,
+              ),
+              _composerIcon(
+                c,
+                Icons.photo_camera_outlined,
+                'كاميرا',
+                _sendingMedia ? null : _showAttachSheet,
+              ),
+            ],
+          ),
+              ),
+            ),
+            const SizedBox(width: Space.u8),
+            // المايك/الإرسال بره الكبسولة على الشمال، زي المرجع.
+            _composerAction(c),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// سجل المكالمات (فيه الفائتة كمان) للمحادثة دي.
+  void _openCallHistory() {
+    Navigator.of(context).push(AppPageRoute<void>(
+      builder: (_) => CallHistoryScreen(
+        chatId: widget.chat.id,
+        peerId: _otherUid,
+        peerName: widget.chat.titleFor(widget.me.id),
+      ),
+    ));
+  }
+
+  /// مكالمة صوتية مع الطرف التاني في المحادثة.
+  void _startVoiceCall() {
+    final uid = _otherUid;
+    if (uid == null) return;
+    unawaited(VoiceCall.launch(
+      context,
+      chatId: widget.chat.id,
+      peerId: uid,
+      peerName: widget.chat.titleFor(widget.me.id),
+      peerAvatar: widget.chat.avatarOf(uid),
+    ));
+  }
+
+  /// شاشة معلومات المجموعة. لو المستخدم خرج منها (pop بـtrue) بنقفل
+  /// المحادثة نفسها لأنه مش عضو فيها تاني.
+  Future<void> _openGroupInfo() async {
+    final left = await Navigator.of(context).push<bool>(
+      AppPageRoute<bool>(
+        builder: (_) => GroupInfoScreen(
+          repository: widget.repository,
+          chat: widget.chat,
+          me: widget.me,
+        ),
+      ),
+    );
+    if (left == true && mounted) Navigator.of(context).maybePop();
+  }
+
+  /// قياس بيكبر مع إعداد «حجم الخط» زي باقي الشات.
+  ///
+  /// الهيدر والكومبوزر كانوا بيقروا قياسات ثابتة (22px أيقونة، 46px زر،
+  /// 40px أفاتار)، فالتكبير 2.0 كان بيكبّر الرسايل وبس.
+  /// الهيدر مضغوط؟ بنحسب العرض الفعلي بعد التكبير: 412 مع تكبير 2.0
+  /// محتاجة نفس مساحة 206، فبتتعامل زي شاشة ضيقة. لازم الهيدر والقايمة
+  /// يستخدموا نفس الشرط، وإلا أزرار بتختفي من غير ما تظهر في القايمة.
+  bool _compactHeader(BuildContext context) =>
+      MediaQuery.sizeOf(context).width /
+          MediaQuery.textScalerOf(context).scale(1) <
+      380;
+
+  double _scaled(BuildContext context, double value, {double maxFactor = 2}) =>
+      MediaQuery.textScalerOf(context)
+          .scale(value)
+          .clamp(value, value * maxFactor);
+
+  Widget _headerAvatar(AppChatColors c, {required bool online}) {
+    final uid = widget.chat.otherUid(widget.me.id);
+    // الجروب: صورة الجروب (ومعاها التغيير المحلي). الفردية: صورة الطرف التاني.
+    final path = widget.chat.isGroup
+        ? (_photoChanged ? _photoOverride : widget.chat.photoUrl)
+        : widget.chat.otherAvatar(widget.me.id);
+    return SizedBox(
+      width: _scaled(context, ChatHeaderMetrics.avatar, maxFactor: 1.2),
+      height: _scaled(context, ChatHeaderMetrics.avatar, maxFactor: 1.2),
+      // نفس الأفاتار في القايمة: الـHero بينقله من الصف للهيدر (جدول ٣).
+      child: Hero(
+        tag: 'chat_avatar_${widget.chat.id}',
+        child: UserAvatar(
+          uid: widget.chat.isGroup ? null : uid,
+          chatId: widget.chat.isGroup ? widget.chat.id : null,
+          isGroup: widget.chat.isGroup,
+          name: widget.chat.titleFor(widget.me.id),
+          path: path,
+          radius: ChatHeaderMetrics.avatar / 2,
+          online: online,
+          onlineColor: c.online,
+          onlineBorderColor: c.topBarBg,
+        ),
+      ),
+    );
+  }
+
+  /// عناصر قائمة خيارات المحادثة (نفس البنود اللي كانت في زرار النقط).
+  List<PopupMenuEntry<String>> _chatMenuItems() => <PopupMenuEntry<String>>[
+        // البحث لازم يبقى متاح على كل المقاسات: أيقونة الهيدر بتختفي على
+        // العرض الضيق، فمن غيره مفيش طريقة تدوّر جوه الشات على الموبايل.
+        const PopupMenuItem<String>(
+          value: 'search',
+          child: Text('بحث في المحادثة'),
+        ),
+        if (!_flags.muted) ...[
+          const PopupMenuItem<String>(
+            value: 'mute8',
+            child: Text('اكتم ٨ ساعات'),
+          ),
+          const PopupMenuItem<String>(
+              value: 'mute7', child: Text('اكتم أسبوع')),
+          const PopupMenuItem<String>(
+              value: 'muteForever', child: Text('اكتم دائماً')),
+        ] else
+          const PopupMenuItem<String>(
+              value: 'unmute', child: Text('شيل الكتم')),
+        PopupMenuItem<String>(
+          value: 'pin',
+          child: Text(_flags.pinned ? 'شيل التثبيت' : 'ثبّت المحادثة'),
+        ),
+        const PopupMenuItem<String>(
+          value: 'wallpaper',
+          child: Text('خلفية المحادثة'),
+        ),
+        PopupMenuItem<String>(
+          value: 'disappearing',
+          child: Text(
+            _disappearingSeconds > 0
+                ? 'الرسايل المختفية: ${_disappearingLabel(_disappearingSeconds)}'
+                : 'الرسايل المختفية',
+          ),
+        ),
+        // على العرض الضيق (320) الأزرار دي بتتشال من الهيدر فبتظهر هنا،
+        // عشان الوظايف تفضل موجودة مش مخفية. البحث مش منهم: له بند فوق
+        // أصلًا، وبند تاني بنفس الوظيفة = عنصر زيادة في القائمة.
+        if (_compactHeader(context) && !widget.chat.isGroup)
+          const PopupMenuItem<String>(
+            value: 'call',
+            child: Text('مكالمة صوتية'),
+          ),
+        if (_compactHeader(context) && !widget.chat.isGroup)
+          const PopupMenuItem<String>(
+            value: 'callHistory',
+            child: Text('سجل المكالمات'),
+          ),
+        if (!widget.chat.isGroup)
+          PopupMenuItem<String>(
+            value: 'block',
+            child: Text(_otherBlocked ? 'إلغاء الحظر' : 'حظر'),
+          ),
+        if (widget.chat.isGroup && widget.chat.isAdmin && !_isSavedChat)
+          const PopupMenuItem<String>(
+            value: 'rename',
+            child: Text('اسم المجموعة'),
+          ),
+        if (widget.chat.isGroup && widget.chat.isAdmin && !_isSavedChat)
+          const PopupMenuItem<String>(
+            value: 'photo',
+            child: Text('صورة المجموعة'),
+          ),
+        if (widget.chat.isGroup && widget.chat.myRole != ChatRole.owner)
+          const PopupMenuItem<String>(
+            value: 'leave',
+            child: Text('اخرج من المجموعة'),
+          ),
+        // لينك المحادثة: messenger://chat/<id> — بيفتحها على أي جهاز فيه
+        // التطبيق من غير ما يدوّر عليها في القايمة.
+        const PopupMenuItem<String>(
+          value: 'copyLink',
+          child: Text('انسخ رابط المحادثة'),
+        ),
+        const PopupMenuItem<String>(
+          value: 'clear',
+          child: Text('امسح المحادثة عندي'),
+        ),
+  ];
+
+  /// قائمة خيارات المحادثة من هيدر AppHeader: الأزرار هناك أيقونة + دالة،
+  /// فبنفتح نفس القائمة برمجيًا تحت الزرار.
+  /// رابط المحادثة: على الموبايل سكيم بيفتح التطبيق، وعلى الويب رابط
+  /// https بيفتح المحادثة في المتصفح.
+  Future<void> _copyChatLink() async {
+    final link = kIsWeb
+        ? webChatLink(kWebAppUrl, widget.chat.id)
+        : 'messenger://chat/${widget.chat.id}';
+    await Clipboard.setData(ClipboardData(text: link));
+    if (mounted) _toast('اتنسخ رابط المحادثة');
+  }
+
+  Future<void> _openChatMenu() async {
+    final OverlayState overlay = Overlay.of(context);
+    final RenderBox box = overlay.context.findRenderObject()! as RenderBox;
+    final Size size = box.size;
+    final String? value = await showMenu<String>(
+      context: context,
+      // المسافة من تحت كانت بتتحسب غلط (size.height - top - 48)، فالقائمة
+      // كانت بتتحشر في مساحة ضيقة و«حذف» بيتقطع. الصح: مسافة صغيرة من
+      // تحت، والقائمة تاخد الطول المتاح بين الهيدر وآخر الشاشة.
+      position: RelativeRect.fromLTRB(
+        Space.u8,
+        MediaQuery.paddingOf(context).top + Space.u48,
+        Space.u8,
+        MediaQuery.paddingOf(context).bottom + Space.u16,
+      ),
+      items: _chatMenuItems(),
+    );
+    if (value != null) _chatMenu(value);
+  }
+
+
+  /// هل الطرف التاني متصل دلوقتي (بيتحكم في لون سطر الحالة).
+  bool get _headerOnline =>
+      !widget.chat.isGroup && _otherPresence.online;
+
+  /// سطر الحالة تحت الاسم في الهيدر.
+  String get _headerSubtitle => widget.chat.isGroup
+      // العربي مالوش «1 أعضاء»: واحد بياخد صيغة المفرد، والجمع من 3
+      // لفوق، والاتنين «عضوان».
+      ? groupMembersLabel(widget.chat.members.length)
+      : _shortPresenceLabel;
+
+  /// أزرار الناحية التانية من الهيدر، بترتيب RTL: فيديو، تليفون، بحث، قائمة.
+  List<AppHeaderAction> _conversationActions(AppChatColors c) {
+    final bool compact = _compactHeader(context);
+    return <AppHeaderAction>[
+      if (!compact && !widget.chat.isGroup)
+        AppHeaderAction(
+          icon: Icons.call,
+          tooltip: 'مكالمة صوتية',
+          onPressed: _startVoiceCall,
+        ),
+      if (!compact)
+        AppHeaderAction(
+          icon: Icons.search,
+          tooltip: 'دوّر في المحادثة',
+          onPressed: _openSearch,
+        ),
+      AppHeaderAction(
+        icon: _flags.muted ? Icons.notifications_off_outlined : Icons.more_vert,
+        tooltip: 'خيارات المحادثة',
+        color: _flags.muted ? c.online : null,
+        onPressed: _openChatMenu,
+      ),
+    ];
+  }
+
+  /// زر إلغاء التحديد المتعدد (بيحل مكان الرجوع في هيدر التحديد).
+  Widget _cancelSelectionButton(AppChatColors c) {
+    return IconButton(
+      tooltip: 'إلغاء التحديد',
+      onPressed: () => setState(_selection.clear),
+      padding: EdgeInsets.zero,
+      constraints: BoxConstraints.tightFor(
+        width: _scaled(context, ChatHeaderMetrics.actionTapTarget, maxFactor: 1.2),
+        height: _scaled(context, ChatHeaderMetrics.actionTapTarget, maxFactor: 1.2),
+      ),
+      icon: Icon(Icons.close, size: ChatHeaderMetrics.actionIcon, color: c.topBarIcon),
+    );
+  }
+
+  List<AppHeaderAction> _selectionActions(AppChatColors c) {
+    return <AppHeaderAction>[
+      AppHeaderAction(
+          icon: Icons.copy_all_outlined, tooltip: 'نسخ', onPressed: _copySelection),
+      AppHeaderAction(
+          icon: Icons.star_border, tooltip: 'حفظ', onPressed: _starSelection),
+      AppHeaderAction(
+          icon: Icons.delete_outline, tooltip: 'حذف', onPressed: _deleteSelection),
+      if (widget.chat.isGroup)
+        AppHeaderAction(
+            icon: Icons.group_outlined,
+            tooltip: 'الأعضاء',
+            onPressed: _openGroupInfo),
+    ];
+  }
+
+  /// هيدر المحادثة: مش AppBar — الترتيب والحشو والخط الفاصل محدّدين
+  /// بالظبط، وفي RTL أول عنصر في الـ Row بيبقى أقصى اليمين.
+  /// معامل تكبير الهيدر مع تكبير نص النظام (سقف 1.3 عشان الشريط ما يبقاش
+  /// عملاق). سهم الرجوع وأزرار الهيدر بيكبروا معاه، زي ما كان قبل التوحيد.
+  double get _headerScale {
+    final double factor = MediaQuery.textScalerOf(context).scale(1);
+    return factor.clamp(1.0, 1.3);
+  }
+
+  PreferredSizeWidget _header(BuildContext context) {
+    final AppChatColors c = AppChatColors.of(context);
+    final double top = MediaQuery.paddingOf(context).top;
+    final bool selecting = _selection.isNotEmpty;
+    final String title = _titleOverride ?? widget.chat.titleFor(widget.me.id);
+    return PreferredSize(
+      preferredSize: Size.fromHeight(_headerScale * Space.u64 + top),
+      child: AppHeader(
+        // العنوان والحالة بيدخلوا بحركة أول ما المحادثة تفتح (صف ٦).
+        animateTitle: true,
+        title: selecting ? '${Ar.number(_selection.length)} محدد' : title,
+        subtitle: selecting ? null : _headerSubtitle,
+        isOnline: selecting ? false : _headerOnline,
+        onBack: () => Navigator.of(context).maybePop(),
+        avatarWidget: selecting ? null : _headerAvatar(c, online: _headerOnline),
+        initials: widget.chat.titleFor(widget.me.id),
+        leading: selecting ? _cancelSelectionButton(c) : null,
+        onTitleTap: selecting
+            ? null
+            : (widget.chat.isGroup ? _openGroupInfo : _openContactProfile),
+        scale: _headerScale,
+        showDivider: true,
+        // المواصفة: هيدر المحادثة u64.
+        barHeight: Space.u64,
+        actions: selecting ? _selectionActions(c) : _conversationActions(c),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // بنفتكر آخر رسالة اترد عليها عشان شريط الرد ينطوي بمحتواه.
+    if (_replyingTo != null) _lastReplyTarget = _replyingTo;
+    final messages = _visible();
+    // الرسايل المؤقتة فوق الكل ومثبتة مكانها: ترتيبها بوقتها المحلي،
+    // مش بالـ seq المزيف. من غير كده رسالة مستنية كانت بتقفز فوق رسالة
+    // وصلت في نفس اللحظة، والمستخدم يشوف ترتيب مش حقيقي.
+    final pending = List<ChatMessage>.from(_outgoing)
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    final reversed = <ChatMessage>[...pending, ...messages.reversed];
+    // خط المحادثة: Noto Naskh Arabic المشحون في التطبيق، مش خط النظام —
+    // عشان الشكل يبقى واحد على كل جهاز. التأثير على شجرة الشات بس.
+    return Theme(
+      data: AppFonts.withChatFont(Theme.of(context)),
+      child: Scaffold(
+      // الـFAB كان بيركب فوق زر الإرسال (89% منه) فالضغطة كانت بتنزل
+      // القايمة بدل ما تبعت. بنرفعه فوق الكومبوزر بمسافة.
+      floatingActionButton: !_farFromBottom
+          ? null
+          : Padding(
+              padding: const EdgeInsets.only(bottom: Space.u72), // design-lint: ok
+              // المواصفة: زر دائري 48 بخلفية card وحد border وظل floating.
+              // ظهور الزر بحركة (صف ٢٨): من 0.8 لـ1 مع fade في 120ms.
+              child: TweenAnimationBuilder<double>(
+                key: const ValueKey<String>('scroll-down-in'),
+                tween: Tween<double>(begin: 0.8, end: 1),
+                duration: context.motion.fast,
+                curve: context.motion.emphasizedCurve,
+                builder: (context, t, child) => Opacity(
+                  opacity: t,
+                  child: Transform.scale(scale: t, child: child),
+                ),
+                // المواصفة: زر دائري 48 بخلفية card وحد border وظل floating.
+                child: Container(
+                  width: Sizes.touchTargetMin,
+                  height: Sizes.touchTargetMin,
+                  decoration: BoxDecoration(
+                    color: context.colors.card,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: context.colors.border),
+                    boxShadow: context.shadows.floating,
+                  ),
+                  child: Material(
+                    color: Colors.transparent,
+                    shape: const CircleBorder(),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: () {
+                        setState(() => _missedWhileAway = 0);
+                        if (_scroll.hasClients) {
+                          _scroll.animateTo(
+                            0,
+                            duration: context.motion.normal,
+                            curve: context.motion.emphasizedCurve,
+                          );
+                        }
+                      },
+                      child: Center(
+                        child: _missedWhileAway > 0
+                            ? Badge.count(
+                                count: _missedWhileAway,
+                                backgroundColor: context.colors.primary,
+                                textColor: context.colors.onPrimary,
+                                child: const Icon(
+                                  Icons.keyboard_arrow_down_rounded,
+                                  size: Sizes.iconMd,
+                                ),
+                              )
+                            : Icon(
+                                Icons.keyboard_arrow_down_rounded,
+                                semanticLabel: 'النزول لآخر الرسايل',
+                                size: Sizes.iconMd,
+                                color: context.colors.primary,
+                              ),
+                      ),
+                    ),
+                  ),
+                ),
+            ),
+            ),
+      appBar: _header(context),
+      body: Column(
+        children: [
+          // شريط «مفيش نت» الرفيع تحت الهيدر (صف ٤١).
+          const OfflineStrip(),
+          if (_error != null)
+            Container(
+              width: double.infinity,
+              color: context.colors.danger.withValues(alpha: Opacities.a14),
+              padding: const EdgeInsets.symmetric(horizontal: Space.u16, vertical: Space.u8),
+              child: Text(
+                _error!,
+                style: TextStyle(fontSize: 12, color: context.colors.danger), // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+              ),
+            ),
+          _pinnedBar(),
+          _disappearingBar(),
+          Expanded(
+            child: reversed.isEmpty
+                ? Stack(
+                    fit: StackFit.expand,
+                    children: <Widget>[
+                      ChatWallpaperLayer(
+                        wallpaper: _wallpaper,
+                        store: _wallpapers,
+                      ),
+                      Center(
+                        child: _settled
+                            ? Text(
+                                'مفيش رسايل لسه — ابدأ الكلام',
+                                style: TextStyle(
+                                  color: context.colors.textDisabled,
+                                ),
+                              )
+                            : const CircularProgressIndicator(),
+                      ),
+                    ],
+                  )
+                : Stack(
+                    fit: StackFit.expand,
+                    children: <Widget>[
+                      // الخلفية جوه الـ Stack مع القايمة، مش حوّالها: تغيير
+                      // الخلفية بيعيد رسم طبقتها لوحدها، والقايمة مبتتبنيش
+                      // تاني مع كل حرف في مربع الكتابة.
+                      ChatWallpaperLayer(
+                        wallpaper: _wallpaper,
+                        store: _wallpapers,
+                      ),
+                      // القايمة بتقصّر من تحت لما الزر يظهر: من غير كده
+                      // الزر بيقعد فوق نص رسايل في أي مكان في القايمة.
+                      AnimatedPadding(
+                        duration: context.motion.fast,
+                        curve: context.motion.emphasizedCurve,
+                        padding: EdgeInsets.only(
+                          bottom: _farFromBottom ? _fabBand : 0,
+                        ),
+                        child: ListView.builder(
+                        controller: _scroll,
+                        reverse: true,
+                        // القايمة معكوسة: أول رسالة بتلزق تحت عند شريط
+                        // الكتابة، والمساحة الزايدة بتبقى فوق مش تحت.
+                        //
+                        // على الشاشات العريضة (1280) الرسايل كانت بتلزق في
+                        // جنب وتسيب ~1050px فراغ. عمود المحادثة محصور في
+                        // 800px ومتوسّط، والخلفية بتفضل بعرض الشاشة.
+                        // الـFAB بيقعد من 72 لـ112 من تحت؛ لما يبقى ظاهر
+                        // بنسيب مساحته كاملة (112 + 8) عشان ما يغطي آخر
+                        // رسالة. الرقم بيتحسب من مقاسه مش ثابت.
+                        // المواصفة: حشوة أفقية sm–md (12) ورأسية u12.
+                        padding: EdgeInsets.only(
+                          top: Space.u12,
+                          bottom: Space.u12 + (_farFromBottom ? _fabSpace : 0),
+                          left: Space.u12 + _sideInset(context),
+                          right: Space.u12 + _sideInset(context),
+                        ),
+                        itemCount: reversed.length,
+                        itemBuilder: (_, index) {
+                          final message = reversed[index];
+                          final older = index + 1 < reversed.length
+                              ? reversed[index + 1]
+                              : null;
+                          final showDay = older == null ||
+                              !_sameDay(older.createdAt, message.createdAt);
+                          final sameSender = older != null &&
+                              older.senderId == message.senderId;
+                          // الفاصل بيتحط مرة واحدة بالظبط: تحت آخر رسالة
+                          // قريتها، ولو اللي بعدها رسالة من غيري. قبل كده
+                          // الشرط كان بيتحقق مع كل رسالة قديمة، فكان بيطلع
+                          // 4 فواصل متتالية — حتى فوق رسايلي أنا.
+                          final newer =
+                              index > 0 ? reversed[index - 1] : null;
+                          final firstUnread = _firstUnreadSeq;
+                          final showUnreadDivider = firstUnread != null &&
+                              message.seq < firstUnread &&
+                              newer != null &&
+                              newer.seq >= firstUnread &&
+                              newer.senderId != widget.me.id;
+                          return Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (showDay) _daySeparator(message.createdAt),
+                              _bubble(
+                                message,
+                                firstInGroup: showDay || !sameSender,
+                                lastInGroup: newer == null ||
+                                    newer.senderId != message.senderId,
+                                gapBefore: showDay
+                                    ? 0
+                                    : (sameSender
+                                        ? Sizes.messageGapSameSender
+                                        : Sizes.messageGapDifferentSender),
+                              ),
+                              // القايمة معكوسة: الفاصل بيتحط **تحت** آخر رسالة
+                              // مقروءة، يعني فوق أول رسالة جديدة.
+                              if (showUnreadDivider) _unreadDivider(),
+                            ],
+                          );
+                        },
+                        ),
+                      ),
+                    ],
+                  ),
+          ),
+          CollapsibleBar(
+            visible: _replyingTo != null,
+            child: _replyBar(target: _replyingTo ?? _lastReplyTarget),
+          ),
+          _videoJobBar(),
+          _uploadBar(),
+          _outboxBar(),
+          CollapsibleBar(visible: _typingNames.isNotEmpty, child: _typingBar()),
+          // مفتاح لقياس ارتفاع الشريط (الرسائل بتظهر فوقه).
+          KeyedSubtree(key: _composerKey, child: _composer()),
+        ],
+      ),
+      ),
+    );
+  }
+}
+
+/// حوار تعديل الرسالة. بيملك الـ controller وبيتخلص منه مع نفسه،
+/// عشان مفيش controller بيفضل معلّق بعد ما الحوار يتقفل.
+class _EditMessageDialog extends StatefulWidget {
+  const _EditMessageDialog({required this.initialText});
+
+  final String initialText;
+
+  @override
+  State<_EditMessageDialog> createState() => _EditMessageDialogState();
+}
+
+class _EditMessageDialogState extends State<_EditMessageDialog> {
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.initialText);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('تعديل الرسالة'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        maxLines: 4,
+        minLines: 1,
+        decoration: const InputDecoration(hintText: 'نص الرسالة'),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('إلغاء'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(_controller.text.trim()),
+          child: const Text('حفظ'),
+        ),
+      ],
+    );
+  }
+}
+
+/// لينك موقّع لمرفق + الوقت اللي بعده يبقى مش صالح.
+class _SignedMedia {
+  const _SignedMedia({required this.url, required this.expiresAt});
+
+  final String? url;
+  final DateTime expiresAt;
+}
+
+/// صورة مرفق بمفتاح ثابت هو id الرسالة.
+///
+/// اللينك الموقّع بيتغير كل ساعة، ولو خلّينا المفتاح هو اللينك، كل
+/// تجديد معناه تنزيل تاني لنفس الصورة. المفتاح هنا الرسالة، فالتحميل
+/// بيحصل مرة واحدة، واللينك الجديد بيستخدم لو الكاش اتفضى.
+// مسار تحميل بديل محفوظ للمراجعة، ومش مستخدم في الواجهة دلوقتي
+// (الصور بتعدي على CachedMediaImage).
+// ignore: unused_element
+class _MessageImage extends ImageProvider<_MessageImage> {
+  const _MessageImage({required this.messageId, required this.url});
+
+  final String messageId;
+  final String url;
+
+  @override
+  Future<_MessageImage> obtainKey(ImageConfiguration configuration) =>
+      SynchronousFuture<_MessageImage>(this);
+
+  @override
+  ImageStreamCompleter loadImage(
+      _MessageImage key, ImageDecoderCallback decode) {
+    // التنزيل الفعلي بيفضل NetworkImage؛ الاختلاف في المفتاح بس.
+    final provider = NetworkImage(url);
+    return provider.loadImage(provider, decode);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is _MessageImage && other.messageId == messageId;
+
+  @override
+  int get hashCode => messageId.hashCode;
+}
+
+/// شريط حالة الطابور اللي فوق الكومبوزر.
+///
+/// السبب والزرار كانوا على طرفي الشاشة (Text متمدّد + TextButton في الآخر):
+/// على 1280 كان بينهم ~1150px، فالعين مش بتربط بينهم. بقوا مجموعة واحدة
+/// متوسّطة بينهم 8-12px، والنص بيلفّ/يتقصّر لو الشاشة ضيقة.
+class OutboxBar extends StatelessWidget {
+  const OutboxBar({
+    super.key,
+    required this.failed,
+    required this.pending,
+    required this.onRetry,
+    required this.onRetryPending,
+  });
+
+  final int failed;
+  final int pending;
+  final VoidCallback onRetry;
+
+  /// المستني مش مرفوض: محاولة فورية بعد تصفير الباك أوف.
+  final VoidCallback onRetryPending;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.only(
+        right: Space.u20,
+        left: Space.u20,
+        bottom: context.spacing.xs,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          if (failed > 0)
+            _row(
+              context,
+              icon: Icons.error_outline_rounded,
+              color: context.colors.danger,
+              label: failed == 1
+                  ? 'رسالة السيرفر رفضها'
+                  : '$failed رسايل السيرفر رفضها',
+              action: TextButton(
+                onPressed: onRetry,
+                style: TextButton.styleFrom(
+                  padding: EdgeInsets.symmetric(horizontal: context.spacing.sm),
+                  minimumSize: const Size(0, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: Text('حاول تاني', style: TextStyle(fontSize: 12)), // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+              ),
+            ),
+          if (pending > 0)
+            _row(
+              context,
+              icon: Icons.cloud_off,
+              color: context.colors.warning,
+              label: pending == 1
+                  ? 'رسالة مستنية النت'
+                  : '$pending رسايل مستنية النت',
+              // المحاولة اليدوية للطابور المستني: من غيرها المستخدم مستني
+              // الباك أوف لوحده ومفيش قدامه أي تصرف (كانت في الشريط القديم
+              // وضاعت وقت توحيد الشريط).
+              action: TextButton(
+                onPressed: onRetryPending,
+                style: TextButton.styleFrom(
+                  padding: EdgeInsets.symmetric(horizontal: context.spacing.sm),
+                  minimumSize: const Size(0, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: Text('جرّب تاني', style: TextStyle(fontSize: 12)), // design-lint: ok (حجم ثابت مقصود لعنصر صغير جوه المكوّن)
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _row(
+    BuildContext context, {
+    required IconData icon,
+    required Color color,
+    required String label,
+    Widget? action,
+  }) {
+    return Center(
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(icon, size: 14, color: color),
+          const SizedBox(width: Space.u6),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: context.typography.meta.copyWith(color: color),
+            ),
+          ),
+          if (action != null) ...<Widget>[
+            SizedBox(width: context.spacing.sm),
+            action,
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// زر إغلاق عارض الصور.
+///
+/// قبل كده كان IconButton عريان: من غير tooltip ولا Semantics، ومقاسه
+/// أصغر من 48×48 (قارئ الشاشة كان بيسميه «زر» من غير وظيفة، والضغطة
+/// كانت صعبة على الموبايل).
+class MediaViewerCloseButton extends StatelessWidget {
+  const MediaViewerCloseButton({super.key, required this.onPressed});
+
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: 'إغلاق الصورة',
+      child: Tooltip(
+        message: 'إغلاق',
+        // الاسم من الـSemantics فوق؛ من غير كده بيتقرا مرتين.
+        excludeFromSemantics: true,
+        child: SizedBox(
+          width: 48,
+          height: 48,
+          child: IconButton(
+            icon: Icon(Icons.close, color: context.colors.onMedia),
+            onPressed: onPressed,
+            style: IconButton.styleFrom(
+              minimumSize: const Size(48, 48),
+              tapTargetSize: MaterialTapTargetSize.padded,
+              padding: EdgeInsets.zero,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// قرار إرسال الفيديو: الملف النهائي + المدة + الناتج المؤقت اللي يتمسح.
+class _VideoSendChoice {
+  const _VideoSendChoice({required this.media, this.duration, this.compressed});
+
+  final PickedMedia media;
+  final Duration? duration;
+  final File? compressed;
+}
+
+/// ذيل الفقاعة: منحنى صغير على الزاوية السفلية الخارجية، بنفس لون الفقاعة،
+/// مرسوم بره حدودها (مفيش قص على الحاوية).
+class _BubbleTailPainter extends CustomPainter {
+  const _BubbleTailPainter({
+    required this.color,
+    required this.mine,
+    required this.direction,
+    required this.insetStart,
+    required this.insetEnd,
+    required this.insetBottom,
+  });
+
+  final Color color;
+  final bool mine;
+
+  /// اتجاه النص وقت الرسم. الذيل بيتحسب منه مش من رقم ثابت.
+  final TextDirection direction;
+
+  /// حشوة الفقاعة، عشان الذيل يترسم على حرف الفقاعة نفسه مش على النص.
+  final double insetStart;
+  final double insetEnd;
+  final double insetBottom;
+
+  /// مقاسات الذيل: 8 عرض × 10 طول، وبيوصل لحرف الفقاعة عند نقطة
+  /// استدارة الزاوية (12) عشان يبان جزء منها.
+  static const double tailWidth = 8;
+  static const double tailHeight = 10;
+  static const double cornerRadius = 12;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // الذيل على ناحية المرسل: الصادر على ناحية النهاية، والوارد على ناحية
+    // البداية. في RTL البداية = يمين والنهاية = شمال.
+    final bool rtl = direction == TextDirection.rtl;
+    // نفس توكن الجهة اللي في الشاشة: الصادر عند start (يمين في RTL).
+    final bool atStart = mine == _ChatBubbleSide.outgoingAtStart;
+    final bool atLeft = atStart ? !rtl : rtl;
+
+    final double h = size.height;
+    final double x = atLeft ? -insetStart : size.width + insetEnd;
+    final double bottom = h + insetBottom;
+    // اتجاه الدخول جوّه الفقاعة: موجب = لليمين.
+    final double into = atLeft ? 1 : -1;
+
+    final Path path = Path()
+      // من حرف الفقاعة عند نقطة الاستدارة، نازل لتحت للطرف.
+      ..moveTo(x, bottom - cornerRadius)
+      ..lineTo(x, bottom + tailHeight)
+      // ونرجع لسطر النهاية بحنية خفيفة.
+      ..quadraticBezierTo(
+        x + into * tailWidth * 0.35,
+        bottom + tailHeight * 0.45,
+        x + into * tailWidth,
+        bottom,
+      )
+      ..close();
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.fill,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_BubbleTailPainter oldDelegate) =>
+      oldDelegate.color != color ||
+      oldDelegate.mine != mine ||
+      oldDelegate.direction != direction ||
+      oldDelegate.insetStart != insetStart ||
+      oldDelegate.insetEnd != insetEnd ||
+      oldDelegate.insetBottom != insetBottom;
+}
+
+/// علامة القراءة: مسارين بيتـرسموا بالكود، مش أيقونة من خط.
+///
+/// أيقونة الخط بتترسم على 12px وبعدها تتكبّر، فبتطلع خطين رفيعين ونقطة
+/// غريبة — «شخبطة» مش صح. هنا المسار هندسي: نزلة قصيرة من فوق، وبعدها
+/// طلعة طويلة، بنهايات وزوايا مدوّرة، وسُمك 1.4dp، ومثبّت على بكسلات
+/// الجهاز عشان ما يطلعش blur.
+/// توكن واحد لجهة الفقاعات في المحادثة. المواصفة: الصادر عند start
+/// (يمين في RTL) والوارد عند end. لو احتاج يتقلب، السطر ده لوحده.
+abstract final class _ChatBubbleSide {
+  static const bool outgoingAtStart = true;
+}
+
+class TickMark extends StatelessWidget {
+  const TickMark({super.key, required this.color, required this.count});
+
+  final Color color;
+
+  /// 1 = اتبعتت (صح واحدة)، 2 = وصلت/اتقرت (صحّين متراكبين).
+  final int count;
+
+  static const double box = 16;
+  static const double overlap = 5;
+  static const double width = box + overlap;
+
+  @override
+  Widget build(BuildContext context) {
+    final double dpr = MediaQuery.maybeOf(context)?.devicePixelRatio ?? 1;
+    return CustomPaint(
+      size: Size(count == 2 ? width : box, box),
+      isComplex: false,
+      painter: _TickPainter(color: color, count: count, dpr: dpr),
+    );
+  }
+}
+
+class _TickPainter extends CustomPainter {
+  const _TickPainter({
+    required this.color,
+    required this.count,
+    required this.dpr,
+  });
+
+  final Color color;
+  final int count;
+  final double dpr;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // سُمك مقرّب لعدد صحيح من بكسلات الجهاز: 1.4dp على 3x = 4px.
+    final double stroke =
+        ((2.2 * dpr).roundToDouble() / dpr).clamp(1.0, 2.6);
+    final Paint paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final double dy = (size.height - TickMark.box) / 2;
+    for (int i = 0; i < count; i++) {
+      final double dx = i * TickMark.overlap;
+      final double left = dx + 1.6;
+      final double top = dy + 7.6;
+      final Path path = Path()
+        ..moveTo(_snap(left), _snap(top))
+        ..lineTo(_snap(left + 3.8), _snap(top + 4.2))
+        ..lineTo(_snap(left + 12.2), _snap(top - 6.4));
+      canvas.drawPath(path, paint);
+    }
+  }
+
+  double _snap(double v) => (v * dpr).roundToDouble() / dpr;
+
+  @override
+  bool shouldRepaint(_TickPainter old) =>
+      old.color != color || old.count != count || old.dpr != dpr;
+}

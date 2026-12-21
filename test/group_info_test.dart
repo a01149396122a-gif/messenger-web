@@ -1,0 +1,117 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:messenger/data/models/chat_summary.dart';
+import 'package:messenger/features/chat/chat_screen.dart';
+import 'package:messenger/features/chat/group_info_screen.dart';
+import 'package:messenger/theme/app_theme.dart';
+
+import 'fake_repository.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+  });
+
+  testWidgets('الضغط على هيدر الجروب بيفتح شاشة المعلومات بالأعضاء',
+      (tester) async {
+    final repo = FakeRepository(chats: <ChatSummary>[groupChat()]);
+    await tester.pumpWidget(MaterialApp(
+      theme: AppTheme.dark(),
+      home: ChatScreen(repository: repo, me: repo.me, chat: groupChat()),
+    ));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('الشلة'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(GroupInfoScreen), findsOneWidget);
+    expect(find.text('معلومات المحادثة'), findsOneWidget);
+    expect(find.text('الأعضاء (٢)'), findsOneWidget);
+    // الأدوار ظاهرة تحت كل عضو.
+    expect(find.textContaining('مالك'), findsWidgets);
+    // أزرار الإدارة والخروج موجودة للأدمن.
+    expect(find.text('أضف عضو'), findsOneWidget);
+    // أنا المالك الوحيد في groupChat() → مينفعش أخرج (الداتابيز بترفض).
+    expect(find.text('خروج من المجموعة'), findsNothing);
+  });
+
+  testWidgets('عضو عادي: بيشوف الخروج ومش بيشوف أزرار الإدارة', (tester) async {
+    final chat = ChatSummary(
+      id: 'group-1',
+      type: ChatType.group,
+      title: 'الشلة',
+      myRole: ChatRole.member,
+      seq: 2,
+      members: const <ChatMemberInfo>[
+        ChatMemberInfo(userId: 'friend', role: ChatRole.owner, username: 'sara', displayName: 'سارة'),
+        ChatMemberInfo(userId: 'me', role: ChatRole.member, username: 'abdullah', displayName: 'عبدالله'),
+      ],
+      lastMessageText: 'أهلاً',
+      lastMessageAt: DateTime(2026, 12, 20, 10, 30),
+    );
+    final repo = FakeRepository(chats: <ChatSummary>[chat]);
+    await tester.pumpWidget(MaterialApp(
+      theme: AppTheme.dark(),
+      home: ChatScreen(repository: repo, me: repo.me, chat: chat),
+    ));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('الشلة'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('خروج من المجموعة'), findsOneWidget);
+    expect(find.text('أضف عضو'), findsNothing);
+  });
+
+  testWidgets('«شيله» بينادي removeMember فعلًا', (tester) async {
+    final chat = ChatSummary(
+      id: 'group-1',
+      type: ChatType.group,
+      title: 'الشلة',
+      myRole: ChatRole.admin,
+      seq: 2,
+      members: const <ChatMemberInfo>[
+        ChatMemberInfo(userId: 'friend', role: ChatRole.owner, username: 'sara', displayName: 'سارة'),
+        ChatMemberInfo(userId: 'me', role: ChatRole.admin, username: 'abdullah', displayName: 'عبدالله'),
+        ChatMemberInfo(userId: 'u3', role: ChatRole.member, username: 'omar', displayName: 'عمر'),
+      ],
+      lastMessageText: 'أهلاً',
+      lastMessageAt: DateTime(2026, 12, 21, 1, 0),
+    );
+    final repo = FakeRepository(chats: <ChatSummary>[chat]);
+    await tester.pumpWidget(MaterialApp(
+      theme: AppTheme.dark(),
+      home: Directionality(
+        textDirection: TextDirection.rtl,
+        child: GroupInfoScreen(repository: repo, chat: chat, me: repo.me),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    // كارت وصف المجموعة زوّد طول الهيدر، فبنمرّر لحد صف عمر قبل ما
+    // نفتح قائمته.
+    await tester.scrollUntilVisible(find.text('عمر'), 200);
+    await tester.pumpAndSettle();
+
+    // قائمة عمر → «شيله من المجموعة» → تأكيد.
+    // الشاشة بقت أطول (كارت الوسائط فوق الأعضاء)، فصف العضو ممكن يبقى تحت
+    // حدود الشاشة في مقاس التست: بنزوّد ليه الأول بدل ما الدوس يضيع.
+    await tester.ensureVisible(find.byIcon(Icons.more_vert).last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.more_vert).last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('شيله من المجموعة'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('شيله'));
+    await tester.pumpAndSettle();
+
+    expect(
+      repo.calls.any((c) => c.startsWith('removeMember:u3')),
+      isTrue,
+      reason: 'الزرار لازم ينادي الريبو، مش يقفل الديالوج بس',
+    );
+  });
+}

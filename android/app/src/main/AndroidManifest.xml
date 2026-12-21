@@ -1,0 +1,162 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- الكاميرا: تصوير صورة أو فيديو من جوه المحادثة، وصورة البروفايل.
+         معلنة هنا صراحة مش بالاعتماد على بلجن المكالمات: قبل كده كانت
+         بتيجي مدموجة من flutter_callkit_incoming، ولو البلجن اتشال أو
+         اتغيّر الكاميرا كانت هتبوظ في صمت (الطلب بيرجع مرفوض من غير حوار). -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- بلجن flutter_contacts مبيكتبش الإذن في المانيفست بتاعه،
+         فلازم نكتبه هنا وإلا الطلب بيرجع مرفوض على الجهاز -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <!-- أندرويد 12 وتحت بس: اختيار صورة من المعرض. أندرويد 13+ بيستخدم
+         منتقي صور النظام اللي مش محتاج إذن، فالإذن ده بيتقفل هناك. -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <!-- حفظ صورة/فيديو من التطبيق في معرض الجهاز. أندرويد 10+ بيكتب في
+         المعرض عن طريق MediaStore من غير أي إذن، فالإذن هنا لحد 9 بس. -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- خدمة الخلفية اللي بتخلي التطبيق عايش عشان الرسايل توصل -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- أندرويد 14+ بيرفض تشغيل خدمة أمامية من غير نوع مصرّح به ومطابق
+         للإذن. dataSync كانت بتشتغل لحد 14، وأندرويد 15 حطّ عليها سقف
+         6 ساعات في اليوم، فالنوع الصح لتطبيق مراسلة هو remoteMessaging. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- الخدمة الأمامية وقت المكالمة الصوتية -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- شاشة كاملة لإشعار المكالمة الواردة (أندرويد ١٤+) -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- قفل التطبيق: بصمة الإصبع -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <uses-permission android:name="android.permission.USE_FINGERPRINT" />
+    <!-- تحديث التطبيق من جوه نفسه: التطبيق مش على متجر، فلازم إذن
+         التثبيت من بره المتجر عشان يقدر يسلّم الـAPK للمثبّت. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- مكالمات صوتية: تحويل الصوت بين السماعة والأذن، ومعرفة حالة الشبكة
+         عشان WebRTC يختار المسار الصح. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <application
+        android:label="رسايل"
+        android:name="${applicationName}"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:icon="@mipmap/ic_launcher">
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="messages_channel" />
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:taskAffinity=""
+            android:theme="@style/LaunchTheme"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:hardwareAccelerated="true"
+            android:windowSoftInputMode="adjustResize">
+            <!-- Specifies an Android theme to apply to this Activity as soon as
+                 the Android process has started. This theme is visible to the user
+                 while the Flutter UI initializes. After that, this theme continues
+                 to determine the Window background behind the Flutter UI. -->
+            <meta-data
+              android:name="io.flutter.embedding.android.NormalTheme"
+              android:resource="@style/NormalTheme"
+              />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+            <!-- «شارك مع رسايل» من أي تطبيق تاني: نص/لينك، صورة، أو ملف. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="text/plain"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="image/*"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="*/*"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="image/*"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="*/*"/>
+            </intent-filter>
+            <!-- لينك محادثة: messenger://chat/<id> -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="messenger"/>
+            </intent-filter>
+            <!-- App Link: رابط الويب https://a01149396122a-gif.github.io/messenger-web/#/chat/<id>
+                 بيفتح التطبيق لو متثبّت. التحقق محتاج assetlinks.json على أصل
+                 الدومين: https://a01149396122a-gif.github.io/.well-known/assetlinks.json -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data
+                    android:scheme="https"
+                    android:host="a01149396122a-gif.github.io"
+                    android:pathPrefix="/messenger-web" />
+            </intent-filter>
+        </activity>
+        <!-- خدمة الخلفية: اسم الكلاس ثابت في الإضافة، مينفعش يتغير -->
+        <service
+            android:name="com.pravera.flutter_foreground_task.service.ForegroundService"
+            android:foregroundServiceType="remoteMessaging"
+            android:exported="false"
+            android:stopWithTask="true" />
+        <!-- خدمة المكالمة: بتشتغل طول المكالمة بس، من غير أي موافقة -->
+        <service
+            android:name=".CallForegroundService"
+            android:foregroundServiceType="microphone"
+            android:exported="false"
+            android:stopWithTask="true" />
+        <!-- تسليم ملف التحديث للمثبّت: النظام مش بيقرا file:// من مساحة
+             التطبيق، فلازم content:// من الـFileProvider. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+        <!-- Don't delete the meta-data below.
+             This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
+        <meta-data
+            android:name="flutterEmbedding"
+            android:value="2" />
+    </application>
+    <!-- Required to query activities that can process text, see:
+         https://developer.android.com/training/package-visibility and
+         https://developer.android.com/reference/android/content/Intent#ACTION_PROCESS_TEXT.
+
+         In particular, this is used by the Flutter engine in io.flutter.plugin.text.ProcessTextPlugin. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.PROCESS_TEXT"/>
+            <data android:mimeType="text/plain"/>
+        </intent>
+    </queries>
+</manifest>

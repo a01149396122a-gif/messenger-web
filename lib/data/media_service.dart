@@ -1,0 +1,642 @@
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:image_picker/image_picker.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+
+import '../design/numerals.dart';
+import 'file_signature.dart';
+import 'image_compressor.dart';
+import 'media_storage.dart';
+import 'permission_service.dart';
+import 'video_media.dart';
+
+/// نوع ملف مش مسموح في باكت chat-media.
+///
+/// الباكت عنده قائمة أنواع مسموحة من patch_022 (صور، صوت، PDF، Word، Excel،
+/// نص). لو بعتنا نوع تاني — أو application/octet-stream زي ما كان بيحصل مع
+/// أي امتداد مش معروف — الرفع بيترفض بـ 415. فبنسأل قبل الرفع، والرسالة
+/// بتوصل للمستخدم بالعربي بدل خطأ شبكة غامض.
+class UnsupportedMediaType implements Exception {
+  const UnsupportedMediaType(this.name);
+  final String name;
+}
+
+/// إيه اللي بيتعمل بصورة جاية من المعرض.
+enum ImagePickPlan {
+  /// تتفتح وبتتبعت زي ما هي.
+  asIs,
+
+  /// صيغة مش من قايمة الإرسال: بتتحوّل JPEG الأول.
+  transcode,
+}
+
+/// صورة بصيغة فلاتر مش بيفكّها (HEIC/AVIF/…) والتحويل لـJPEG فشل.
+///
+/// رسالة واضحة للمستخدم أحسن من صورة مكسورة عنده أو عند الطرف التاني.
+class ImageFormatUnsupported implements Exception {
+  const ImageFormatUnsupported(this.name);
+  final String name;
+
+  String get message =>
+      'الصورة دي بصيغة مش مدعومة — حوّلها JPG وابعت تاني';
+}
+
+/// إذن الكاميرا مرفوض (أو مقفول نهائيًا) فالكاميرا مش هتفتح.
+///
+/// قبل كده الدالة كانت بترجع null — نفس نتيجة «المستخدم قفل الكاميرا من
+/// غير ما يصوّر» — فزرار الكاميرا كان بيبان ميّت من غير أي رسالة.
+class CameraPermissionDenied implements Exception {
+  const CameraPermissionDenied();
+}
+
+/// الملف أكبر من حد الباكت.
+///
+/// الباكت `chat-media` مسجّل عليه `file_size_limit = 10485760` في
+/// patch_022، وأي حاجة أكبر بترجع 413 بعد ما البايتات تتحوّل على الشبكة
+/// كلها. الفحص هنا بيحصل قبل أول بايت، والرسالة بتوصل للمستخدم مفهومة.
+class MediaTooLarge implements Exception {
+  const MediaTooLarge(this.size);
+
+  final int size;
+}
+
+/// مرفق جاهز للرفع: الملف على الجهاز + بياناته.
+class PickedMedia {
+  const PickedMedia({
+    required File file,
+    required this.name,
+    required this.mime,
+    required this.size,
+    this.isImage = false,
+    this.isVideo = false,
+    this.width,
+    this.height,
+    this.originalSize,
+  })  : localFile = file,
+        bytes = null;
+
+  PickedMedia.fromBytes({
+    required Uint8List bytes,
+    required this.name,
+    required this.mime,
+    this.isImage = false,
+    this.isVideo = false,
+    this.width,
+    this.height,
+    this.originalSize,
+  })  : bytes = bytes,
+        size = bytes.lengthInBytes,
+        localFile = null;
+
+  final File? localFile;
+  final Uint8List? bytes;
+  File get file =>
+      localFile ?? (throw StateError('Browser media has no local file'));
+  final String name;
+  final String mime;
+  final int size;
+  final bool isImage;
+
+  /// فيديو: الحد بتاعه أكبر (٥٠ ميجا) وليه صورة مصغرة ومشغل.
+  final bool isVideo;
+  final int? width;
+  final int? height;
+
+  /// حجم الأصل قبل الضغط (null = الملف مرفوع زي ما هو). بيتحفظ مع الرسالة
+  /// عشان الفقاعة تعرض «اتوفر كذا» بشكل حقيقي مش تخمين.
+  final int? originalSize;
+
+  Map<String, dynamic> toMetadata(String path) => <String, dynamic>{
+        'path': path,
+        'name': name,
+        'size': size,
+        'mime': mime,
+        if (width != null) 'width': width,
+        if (height != null) 'height': height,
+        if (originalSize != null) 'original_size': originalSize,
+      };
+}
+
+/// صورة جاهزة للإرسال: الأصل، ونسخة مضغوطة لو الضغط وفّر فعلًا.
+class PreparedImage {
+  const PreparedImage({required this.original, this.compressed});
+
+  final PickedMedia original;
+  final PickedMedia? compressed;
+
+  /// في نسخة أصغر نعرضها للمستخدم؟
+  bool get hasSmaller => compressed != null && compressed!.size < original.size;
+
+  /// اللي بيتبعت افتراضيًا: المضغوط لو موجود، وإلا الأصل.
+  ///
+  /// المضغوط بياخد `originalSize` بتاع الأصل عشان الفقاعة تعرض التوفير.
+  PickedMedia get preferred {
+    if (!hasSmaller) return original;
+    final c = compressed!;
+    if (c.localFile != null) {
+      return PickedMedia(
+        file: c.localFile!,
+        name: c.name,
+        mime: c.mime,
+        size: c.size,
+        isImage: c.isImage,
+        isVideo: c.isVideo,
+        width: c.width,
+        height: c.height,
+        originalSize: original.size,
+      );
+    }
+    return PickedMedia.fromBytes(
+      bytes: c.bytes!,
+      name: c.name,
+      mime: c.mime,
+      isImage: c.isImage,
+      isVideo: c.isVideo,
+      width: c.width,
+      height: c.height,
+      originalSize: original.size,
+    );
+  }
+
+  /// نسبة التوفير 0..1.
+  double get savedFraction {
+    if (!hasSmaller || original.size <= 0) return 0;
+    final saved = (original.size - compressed!.size) / original.size;
+    return saved <= 0 ? 0 : (saved > 1 ? 1 : saved);
+  }
+}
+
+/// اختيار الصور والملفات، الضغط، الرفع، واللينكات الموقعة.
+///
+/// مسار الرفع إجباري: <chat_id>/<user_id>/<file> — ده اللي صلاحيات
+/// التخزين في الداتابيز بتتحقق منه (أول مجلد = المحادثة، تاني = المستخدم).
+class MediaService {
+  MediaService._();
+
+  static final MediaService instance = MediaService._();
+
+  static const String bucket = 'chat-media';
+
+  /// الحد الموحّد للمرفق الواحد: ١٥٠ ميجا (قرار صاحب المشروع 2026-12-21).
+  ///
+  /// نفس الرقم في media-upload-url وmedia-verify وmedia-cleanup — لو اتغيّر
+  /// في واحد منهم لازم يتغيّر في الباقي، وإلا السيرفر بيرفض بعد ما البايتات
+  /// تكون اتحوّلت كلها.
+  static const int maxUploadBytes = 150 * 1024 * 1024;
+
+  /// حد الفيديو: ١٥٠ ميجا زي الباقي (بقى نفس حد الصور والملفات).
+  ///
+  /// سايبين الاسم منفصل عشان لو رجعنا نفرّق بينهم تاني، المكان واحد.
+  static const int maxVideoBytes = VideoMedia.maxBytes;
+
+  /// نفس الحد بالظبط بس مكتوب للمستخدم في الرسالة.
+  static const int maxUploadMb = maxUploadBytes ~/ (1024 * 1024);
+
+  /// الحد المناسب لنوع الملف.
+  static int limitFor({String? mime, bool isVideo = false}) =>
+      (isVideo || VideoMedia.isVideoMime(mime))
+          ? maxVideoBytes
+          : maxUploadBytes;
+
+  /// هل الخطأ معناه «الملف أكبر من الحد»؟
+  ///
+  /// ده **فشل دائم**: إعادة المحاولة بنفس الملف هتفشل بنفس الشكل كل مرة،
+  /// وبتاكل بطارية وداتا على الفاضي. عكس [isTransient]-style أخطاء
+  /// الشبكة، ده بيطلع من الطابور ويتعلّم، مش بيتأجل.
+  static bool isTooLargeError(Object error) {
+    if (error is MediaTooLarge) return true;
+    if (error is StorageException) {
+      if (error.statusCode == '413') return true;
+      final message = error.message.toLowerCase();
+      if (message.contains('payload too large') ||
+          message.contains('entity too large') ||
+          message.contains('maximum allowed size') ||
+          message.contains('exceeded the maximum')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  final ImagePicker _picker = ImagePicker();
+
+  /// اختيار صورة من المعرض — زي ما هي من الجهاز.
+  ///
+  /// الضغط **مش** هنا: الشات بيعرض للمستخدم الحجم قبل وبعد ويخليه يختار
+  /// ([prepareImageForSend])، والشاشات التانية اللي محتاجة مقاس معين
+  /// (صورة البروفايل، صورة الجروب) بتقص وتضغط بنفسها.
+  Future<PickedMedia?> pickImage() async {
+    final picked = await _picker.pickImage(source: ImageSource.gallery);
+    if (picked == null) return null;
+    if (kIsWeb) {
+      final mime = _mimeOf(picked.name);
+      if (mime == null || !mime.startsWith('image/')) {
+        throw UnsupportedMediaType(picked.name);
+      }
+      final size = await picked.length();
+      if (size > maxUploadBytes) throw MediaTooLarge(size);
+      return PickedMedia.fromBytes(
+        bytes: await picked.readAsBytes(),
+        name: picked.name,
+        mime: mime,
+        isImage: true,
+      );
+    }
+
+    final file = File(picked.path);
+    final plan = planForImageName(picked.name);
+    if (plan == ImagePickPlan.transcode) {
+      // صيغة مش من قايمة الإرسال (HEIC/HEIF/AVIF/BMP/TIFF أو اسم من غير
+      // امتداد). موبايلات كتير بتصور HEIC، وفلاتر مش بيفك ترميزه — فلو
+      // بعتناها بنوع JPEG الطرف التاني بيشوف صورة مكسورة. بنحوّلها هنا.
+      final converted = await ImageCompressor.toJpeg(
+        file: file,
+        name: picked.name,
+      );
+      if (converted == null || converted.file == null) {
+        throw ImageFormatUnsupported(picked.name);
+      }
+      final stamp = DateTime.now().millisecondsSinceEpoch;
+      return PickedMedia(
+        file: converted.file!,
+        name: 'صورة_$stamp.jpg',
+        mime: 'image/jpeg',
+        size: converted.size,
+        isImage: true,
+      );
+    }
+    final mime = _mimeOf(picked.name) ?? 'image/jpeg';
+    final stamp = DateTime.now().millisecondsSinceEpoch;
+    final ext = mime == 'image/png'
+        ? 'png'
+        : (mime == 'image/webp' ? 'webp' : 'jpg');
+    return PickedMedia(
+      file: file,
+      name: 'صورة_$stamp.$ext',
+      mime: mime,
+      size: await file.length(),
+      isImage: true,
+    );
+  }
+
+  /// إيه اللي نعمله بصورة جاية من المعرض؟
+  ///
+  /// الصيغ اللي فلاتر بيفكّها وبيبعتها التطبيق زي ما هي بتعدي، والباقي
+  /// بيتحوّل JPEG قبل الرفع. GIF بيتعرض عادي في التطبيق رغم إن النوع
+  /// المعلن jpeg، والتحويل بيضيّع الأنيميشن فبنسيبه زي ما هو.
+  static ImagePickPlan planForImageName(String name) {
+    final ext = extensionOf(name);
+    switch (ext) {
+      case 'jpg':
+      case 'jpeg':
+      case 'png':
+      case 'webp':
+      case 'gif':
+        return ImagePickPlan.asIs;
+      default:
+        return ImagePickPlan.transcode;
+    }
+  }
+
+  /// الامتداد بحروف صغيرة، من غير نقطة (فاضي لو مفيش امتداد).
+  static String extensionOf(String name) {
+    final dot = name.lastIndexOf('.');
+    if (dot < 0 || dot == name.length - 1) return '';
+    return name.substring(dot + 1).toLowerCase();
+  }
+
+  /// نسخة مضغوطة من الصورة + الأصل، عشان المستخدم يختار.
+  ///
+  /// بيرجع الأصل بس لو الضغط مش متاح أو مش مستاهل (صورة صغيرة أصلاً) أو
+  /// فشل/اتأخر — الإرسال ما بيقفش بسبب الضغط أبدًا.
+  Future<PreparedImage> prepareImageForSend(PickedMedia original) async {
+    if (!original.isImage) return PreparedImage(original: original);
+    try {
+      final compressed = original.localFile != null
+          ? await ImageCompressor.compressFile(
+              file: original.localFile!,
+              name: original.name,
+              mime: original.mime,
+              size: original.size,
+            )
+          : (original.bytes != null
+              ? await ImageCompressor.compressBytes(
+                  bytes: original.bytes!,
+                  name: original.name,
+                  mime: original.mime,
+                )
+              : null);
+      if (compressed == null) return PreparedImage(original: original);
+      final media = compressed.file != null
+          ? PickedMedia(
+              file: compressed.file!,
+              name: compressed.name,
+              mime: compressed.mime,
+              size: compressed.size,
+              isImage: true,
+              width: compressed.width,
+              height: compressed.height,
+              originalSize: original.size,
+            )
+          : PickedMedia.fromBytes(
+              bytes: compressed.bytes!,
+              name: compressed.name,
+              mime: compressed.mime,
+              isImage: true,
+              width: compressed.width,
+              height: compressed.height,
+              originalSize: original.size,
+            );
+      return PreparedImage(original: original, compressed: media);
+    } catch (_) {
+      return PreparedImage(original: original);
+    }
+  }
+
+  /// الامتدادات المسموحة — نفس قائمة الباكت في patch_022 بالظبط.
+  /// لو أضفت نوع هناك، زوده هنا، وإلا الرفع هيفشل بـ 415.
+  static const List<String> allowedExtensions = <String>[
+    'jpg',
+    'jpeg',
+    'png',
+    'webp',
+    'pdf',
+    'txt',
+    'doc',
+    'docx',
+    'xlsx',
+    'mp3',
+    'm4a',
+    'aac',
+    'ogg',
+    'mp4',
+    'mov',
+    'm4v',
+    'webm',
+  ];
+
+  Future<PickedMedia?> pickFile() async {
+    // بنفلتر من الواجهة نفسها كمان، مش بس في الرفع.
+    final result = await FilePicker.platform.pickFiles(
+      withData: false,
+      withReadStream: kIsWeb,
+      type: FileType.custom,
+      allowedExtensions: allowedExtensions,
+    );
+    final files = result?.files;
+    if (files == null || files.isEmpty) return null;
+    final picked = files.first;
+    if (kIsWeb) {
+      var mime = _mimeOf(picked.name);
+      final isVideo = VideoMedia.mimeFor(picked.name) != null;
+      final maxBytes = limitFor(mime: mime, isVideo: isVideo);
+      if (picked.size > maxBytes) throw MediaTooLarge(picked.size);
+      final stream = picked.readStream;
+      if (stream == null) return null;
+      final bytes = BytesBuilder(copy: false);
+      await for (final chunk in stream) {
+        if (bytes.length + chunk.length > maxBytes) {
+          throw MediaTooLarge(bytes.length + chunk.length);
+        }
+        bytes.add(chunk);
+      }
+      final data = bytes.takeBytes();
+      var name = picked.name;
+      if (mime == null) {
+        mime = mimeFromSignature(_headOf(data), tail: _tailOf(data));
+        if (mime == null || !extensionForMime.containsKey(mime)) {
+          throw UnsupportedMediaType(picked.name);
+        }
+        name = _nameWithExtension(picked.name, mime);
+      }
+      return PickedMedia.fromBytes(
+        bytes: data,
+        name: name,
+        mime: mime,
+        isImage: mime.startsWith('image/'),
+        isVideo: isVideo || VideoMedia.isVideoMime(mime),
+      );
+    }
+    final path = picked.path;
+    if (path == null) return null;
+
+    final file = File(path);
+    final size = await file.length();
+    var mime = _mimeOf(picked.name);
+    var name = picked.name;
+    if (mime == null) {
+      // مدير الملفات بيرجّع أسماء من غير امتداد (`report`) أو بامتداد
+      // غلط. قبل كده كان بيترفض، والملف سليم. النوع من البايتات، والاسم
+      // بياخد الامتداد الصح عشان يتفتح عند المستلم.
+      mime = await _sniffFile(file);
+      if (mime == null || !extensionForMime.containsKey(mime)) {
+        throw UnsupportedMediaType(picked.name);
+      }
+      name = _nameWithExtension(picked.name, mime);
+    }
+    return PickedMedia(
+      file: file,
+      name: name,
+      mime: mime,
+      size: size,
+    );
+  }
+
+  /// نوع الملف من بايتاته (أول ٤ كيلو وآخر ٤ كيلو).
+  static Future<String?> _sniffFile(File file) async {
+    try {
+      final length = await file.length();
+      if (length <= 0) return null;
+      final head = await _readRange(file, 0, signatureHeadBytes);
+      final tail = length > signatureHeadBytes
+          ? await _readRange(
+              file,
+              length - signatureTailBytes,
+              signatureTailBytes,
+            )
+          : null;
+      return mimeFromSignature(head, tail: tail);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<Uint8List> _readRange(File file, int start, int count) async {
+    final handle = await file.open();
+    try {
+      await handle.setPosition(start < 0 ? 0 : start);
+      final read = await handle.read(count);
+      return Uint8List.fromList(read);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  static Uint8List _headOf(Uint8List bytes) => bytes.length <= signatureHeadBytes
+      ? bytes
+      : Uint8List.sublistView(bytes, 0, signatureHeadBytes);
+
+  static Uint8List? _tailOf(Uint8List bytes) =>
+      bytes.length <= signatureTailBytes
+          ? null
+          : Uint8List.sublistView(bytes, bytes.length - signatureTailBytes);
+
+  /// اسم بامتداد صح لو الاسم الأصلي من غير امتداد أو بامتداد مش معروف.
+  static String _nameWithExtension(String name, String mime) {
+    final ext = extensionForMime[mime];
+    if (ext == null) return name;
+    if (allowedExtensions.contains(extensionOf(name))) return name;
+    final current = extensionOf(name);
+    final base = current.isEmpty
+        ? name
+        : name.substring(0, name.length - current.length - 1);
+    return '$base.$ext';
+  }
+
+  /// نوع الملف من امتداده — ولازم يبقى نوع من القائمة المسموحة،
+  /// مش application/octet-stream.
+  String? _mimeOf(String name) {
+    final dot = name.lastIndexOf('.');
+    final ext = dot >= 0 ? name.substring(dot + 1).toLowerCase() : '';
+    switch (ext) {
+      case 'jpg':
+      case 'jpeg':
+        return 'image/jpeg';
+      case 'png':
+        return 'image/png';
+      case 'webp':
+        return 'image/webp';
+      case 'pdf':
+        return 'application/pdf';
+      case 'txt':
+        return 'text/plain';
+      case 'doc':
+        return 'application/msword';
+      case 'docx':
+        return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+      case 'xlsx':
+        return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+      case 'mp3':
+        return 'audio/mpeg';
+      case 'm4a':
+        return 'audio/mp4';
+      case 'aac':
+        return 'audio/aac';
+      case 'ogg':
+        return 'audio/ogg';
+      default:
+        // الفيديو ليه منطق مستقل (حد أكبر + صورة مصغرة + مشغل).
+        final video = VideoMedia.mimeFor(name);
+        if (video != null) return video;
+        // gif / zip / xls / أي حاجة تانية: الباكت بيرفضها، فبنرفضها هنا
+        // برسالة مفهومة بدل 415 من السيرفر.
+        return null;
+    }
+  }
+
+  /// اختيار فيديو من المعرض أو تصويره بالكاميرا.
+  ///
+  /// التصوير بيمشي على كاميرا النظام، فمفيش إذن كاميرا في التطبيق نفسه
+  /// (ومفيش `CAMERA` في المانيفست) — نفس أسلوب الصور.
+  Future<PickedMedia?> pickVideo({bool camera = false}) async {
+    // الكاميرا معلنة في المانيفست (بتیجي من بلجن المكالمات)، فلازم الإذن
+    // قبل فتح كاميرا النظام، وإلا الطلب بيرجع مرفوض من غير أي شرح.
+    if (camera && !await PermissionService.instance.ensureCamera()) {
+      throw const CameraPermissionDenied();
+    }
+    final picked = await _picker.pickVideo(
+      source: camera ? ImageSource.camera : ImageSource.gallery,
+    );
+    if (picked == null) return null;
+    if (kIsWeb) {
+      final mime = VideoMedia.mimeFor(picked.name);
+      if (mime == null) throw UnsupportedMediaType(picked.name);
+      final size = await picked.length();
+      if (size > maxVideoBytes) throw MediaTooLarge(size);
+      return PickedMedia.fromBytes(
+        bytes: await picked.readAsBytes(),
+        name: picked.name,
+        mime: mime,
+        isVideo: true,
+      );
+    }
+
+    final file = File(picked.path);
+    final name = _videoName(picked.path);
+    final mime = VideoMedia.mimeFor(name);
+    if (mime == null) throw UnsupportedMediaType(name);
+
+    return PickedMedia(
+      file: file,
+      name: name,
+      mime: mime,
+      size: await file.length(),
+      isVideo: true,
+    );
+  }
+
+  /// اسم لطيف للفيديو بدل مسار الكاميرا المؤقت.
+  String _videoName(String path) {
+    final last = path.split('/').last;
+    final dot = last.lastIndexOf('.');
+    final ext = dot >= 0 ? last.substring(dot + 1).toLowerCase() : 'mp4';
+    final stamp = DateTime.now().millisecondsSinceEpoch;
+    return 'فيديو_$stamp.$ext';
+  }
+
+  /// بيرفع الملف ويرجع المسار جوه الباكت.
+  ///
+  /// بيفحص الحجم قبل أي رفع: الملف اللي عدّى حد الباكت مش هيتبعت، وبيترمي
+  /// [MediaTooLarge] بدل ما نستنى 413 بعد ما البايتات تروح كلها.
+  Future<String> upload({
+    required String chatId,
+    required String uid,
+    required PickedMedia media,
+    void Function(double progress)? onProgress,
+  }) async {
+    if (media.size > limitFor(mime: media.mime, isVideo: media.isVideo)) {
+      throw MediaTooLarge(media.size);
+    }
+    // الرفع بيمشي على المزوّد الشغال (B2) — الشاشات كلها بتتكلم مع
+    // MediaService، فالتحويل ما بيلمسش ولا شاشة.
+    return activeMediaStorage.upload(
+      chatId: chatId,
+      uid: uid,
+      media: media,
+      onProgress: onProgress,
+    );
+  }
+
+  /// لينك قراءة مؤقت لعرض الصورة أو فتح الملف.
+  Future<String?> signedUrl(String path, {String? bucketId}) async {
+    try {
+      if (bucketId != null && bucketId != bucket) {
+        return await Supabase.instance.client.storage
+            .from(bucketId)
+            .createSignedUrl(path, 900);
+      }
+      final media = await activeMediaStorage.readUrl(path);
+      return media?.url;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// أخطاء الرفع اللي مش هتتحل بإعادة المحاولة: الملف كبير، أو مساحة
+  /// التخزين خلصت. الاتنين فشل دائم — إعادة المحاولة بتاكل بطارية وداتا
+  /// على الفاضي، والمستخدم محتاج رسالة مفهومة بدل «مفيش نت».
+  static bool isPermanentUploadError(Object error) =>
+      isTooLargeError(error) ||
+      error is MediaStorageFull ||
+      error is MediaUploadRejected;
+
+  /// الرسالة العربية اللي تتعرض للمستخدم لخطأ رفع دائم.
+  static String permanentUploadMessage(Object error) {
+    if (error is MediaUploadRejected) return error.message;
+    if (error is MediaStorageFull) return MediaStorageFull.message;
+    return 'الملف أكبر من ${Ar.number(maxUploadMb)} ميجا — مش هينفع يتبعت';
+  }
+}

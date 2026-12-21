@@ -1,0 +1,534 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'design/app_motion.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+
+import 'data/app_route_observer.dart';
+import 'data/auto_download_settings.dart';
+import 'data/app_lock_service.dart';
+import 'data/auth_service.dart';
+import 'data/avatar_store.dart';
+import 'data/chat_repository.dart';
+import 'data/models/app_user.dart';
+import 'data/local_message_store.dart';
+import 'data/media_cache.dart';
+import 'data/notification_service.dart';
+import 'data/push_service.dart';
+import 'data/offline_error.dart';
+import 'data/network_status.dart';
+import 'data/outbox.dart';
+import 'data/perf_log.dart';
+import 'data/profile_cache.dart';
+import 'data/presence_service.dart';
+import 'data/self_setup_channel.dart';
+import 'data/theme_mode_service.dart';
+import 'data/delivery_marker.dart';
+import 'data/user_realtime.dart';
+import 'data/supabase_chat_repository.dart';
+import 'config/features.dart';
+import 'features/auth/invite_code_dialog.dart';
+import 'features/auth/new_password_screen.dart';
+import 'features/auth/profile_setup_screen.dart';
+import 'features/auth/sign_in_screen.dart';
+import 'features/calls/call_foreground_guard.dart';
+import 'features/calls/call_kit_service.dart';
+import 'features/calls/call_navigator.dart';
+import 'features/calls/call_service.dart';
+import 'features/chats/chat_list_screen.dart';
+import 'features/lock/app_lock_gate.dart';
+import 'features/update/update_gate.dart';
+import 'design/app_design.dart';
+import 'design/app_text_scale.dart';
+import 'theme/app_theme.dart';
+import 'theme/arabic_material_localizations.dart';
+
+class MessengerApp extends StatelessWidget {
+  const MessengerApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    // الوضع الافتراضي داكن، والفاتح/حسب النظام اختياري من الإعدادات.
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: ThemeModeService.instance.mode,
+      builder: (context, mode, _) => MaterialApp(
+      title: appBranding.appName,
+      // زر الرجوع الافتراضي يقول «رجوع» لقارئ الشاشة زي زر المحادثة.
+      localizationsDelegates: <LocalizationsDelegate<dynamic>>[
+        ArabicMaterialLocalizations.delegate,
+        DefaultWidgetsLocalizations.delegate,
+      ],
+      debugShowCheckedModeBanner: false,
+      // شاشة المكالمة بتتفتح من هنا (بث وارد أو إشعار مكالمة).
+      navigatorKey: callNavigatorKey,
+      // المحادثة بتعرف من هنا امتى بقت هي اللي قدام المستخدم (شوف
+      // appRouteObserver): من غيره إشعارات بتوصل عن شات مفتوح قدامه.
+      navigatorObservers: <NavigatorObserver>[appRouteObserver],
+      theme: AppTheme.light(),
+      darkTheme: AppTheme.dark(),
+      themeMode: mode,
+      // تبديل الوضع/الباليت بيمشي على مدة الحركة (320ms) مش الافتراضي.
+      themeAnimationDuration: activeDesign.value.effectiveMotion.slow,
+      themeAnimationCurve: activeDesign.value.effectiveMotion.standardCurve,
+      // RTL من أول يوم
+      builder: (context, child) => Directionality(
+        textDirection: TextDirection.rtl,
+        // تكبير الخط على مستوى التطبيق: خط النظام × إعداد التطبيق.
+        // بوابة التحديث حوالين كل الشاشات: بتقرا app_config وتنبّه لو
+        // فيه نسخة أحدث، وتقفل بس لو النسخة دي مش مسموحة خلاص.
+        child: AppTextScale(
+          child: CallScreenHost(
+            // بوابة القفل جوّه حاضنة المكالمات وفوق كل الشاشات: القفل
+            // بيغطي المحتوى، والمكالمة الواردة بتفضل تظهر فوقه.
+            child: AppLockGate(
+              child: UpdateGate(child: child ?? const SizedBox.shrink()),
+            ),
+          ),
+        ),
+      ),
+      home: const AuthGate(),
+      ),
+    );
+  }
+}
+
+/// بيقرر يعرض إيه: تسجيل دخول / استكمال بروفايل / قائمة المحادثات.
+class AuthGate extends StatefulWidget {
+  const AuthGate({super.key});
+
+  @override
+  State<AuthGate> createState() => _AuthGateState();
+}
+
+class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
+  final AuthService _auth = AuthService();
+  final ChatRepository _repository = SupabaseChatRepository();
+
+  User? _user;
+  Future<AppUser?>? _profileFuture;
+  Future<bool?>? _inviteFuture;
+  String? _invitePromptHandledFor;
+
+  /// آخر بروفايل محفوظ على الجهاز. بيتعرض لحد ما السيرفر يرد، عشان
+  /// الشاشة تفتح على المحادثات بدل حلقة انتظار.
+  AppUser? _fastProfile;
+
+  /// آخر محاولة لتحميل البروفايل فشلت (شبكة). بيتحكم في إعادة المحاولة
+  /// التلقائية لما الشبكة ترجع.
+  bool _profileFailed = false;
+
+  /// الجلسة خلصت لوحدها (توكن/refresh token رفضه السيرفر) من غير ما
+  /// المستخدم يدوس خروج. بنقولها في شاشة الدخول بدل ما الشاشة تتقلب له
+  /// من غير أي كلمة.
+  bool _sessionEnded = false;
+  StreamSubscription<AuthState>? _sub;
+  StreamSubscription<bool>? _networkSub;
+  StreamSubscription<AuthState>? _recoverySub;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    // الضبط الذاتي — صفر تدخّل من المستخدم:
+    // ١) خدمة أمامية شغّالة طول المكالمة بس، بتتظبط لوحدها.
+    // ٢) فحص صلاحية الشاشة الكاملة في الخلفية؛ لو ناقصة بتتسجل في اللوج
+    //    بس، ومفيش أي كارت أو طلب.
+    CallForegroundGuard.instance.start(CallService.instance);
+    // القفل بيوقف نبضة «أنا هنا»: حد يشوفك أونلاين والتطبيق مقفول قدامك
+    // معناه إنه فاكرك شايف الرسالة. أول ما تفتح القفل بترجع النبضة.
+    AppLockService.instance.locked.addListener(_onLockChanged);
+    unawaited(SelfSetupChannel.logFullScreenIntent());
+    _user = _auth.currentUser;
+    _loadProfile();
+    // أول ما الشبكة ترجع بنعيد تحميل البروفايل لو كان فشل: من غير كده
+    // المستخدم قاعد على شاشة خطأ والرسايل المستنية محفوظة ومش بتتبعت.
+    NetworkStatus.instance.start();
+    _networkSub = NetworkStatus.instance.changes.listen((online) {
+      if (!mounted || !online) return;
+      if (_profileFuture == null) return;
+      setState(() => _loadProfile());
+    });
+    _sub = _auth.authStateChanges.listen((state) {
+      if (!mounted) return;
+      final nextUser = state.session?.user;
+      // أول حدث في الستريم هو الجلسة الحالية نفسها (بيوصل لحظة الاشتراك).
+      // لو نفس المستخدم، البروفايل وكود التفعيل اللي اتطلبوا في initState
+      // كفاية — الطلب التاني كان بيضاعف أول حاجات الإقلاع ببلاش.
+      if (nextUser?.id == _user?.id) return;
+      // خروج يدوي (زرار، حذف حساب، استرجاع قفل) مش «جلسة خلصت»: بنشوف
+      // الوقت كمان لأن حدث الخروج في الستريم بيوصل بعد ما signOut ترجع.
+      final endedOnItsOwn = nextUser == null &&
+          _user != null &&
+          !AuthService.signingOutManually &&
+          !AuthService.signOutWasManualRecently;
+      setState(() {
+        _invitePromptHandledFor = null;
+        _inviteFuture = null;
+        _user = nextUser;
+        _profileFuture = null;
+        if (endedOnItsOwn) _sessionEnded = true;
+        if (nextUser != null) _sessionEnded = false;
+      });
+      _loadProfile();
+    });
+
+    // رجوع المستخدم من لينك استرجاع كلمة السر: جلسة مؤقتة بتسمح بتغيير
+    // الباسورد بس، فبنفتح شاشة كلمة سر جديدة. المفتاح مفتوح على الويب
+    // (شوف passwordResetWithLink)، وعلى الموبايل اللينك بيفتح نسخة الويب.
+    if (passwordResetWithLink) {
+      _recoverySub = _auth.recoveryEvents.listen((_) => _openNewPassword());
+    }
+  }
+
+  /// شاشة كلمة سر جديدة بعد اللينك (الويب).
+  void _openNewPassword() {
+    final navigator = callNavigatorKey.currentState;
+    if (navigator == null) return;
+    navigator.push(AppPageRoute<void>(
+      builder: (_) => NewPasswordScreen(auth: _auth),
+    ));
+  }
+
+  /// البروفايل: من السيرفر، ولو الشبكة قطعت بنرجع لآخر نسخة محفوظة على
+  /// الجهاز. من غيرها التطبيق بيفتح على شاشة خطأ مقفولة والرسايل المستنية
+  /// محفوظة بس مش ظاهرة.
+  Future<AppUser?> _profileWithCache(String uid) async {
+    try {
+      final profile = await _repository.getProfile(uid);
+      _profileFailed = false;
+      unawaited(PerfLog.mark('boot_profile'));
+      if (profile != null) unawaited(ProfileCache.instance.save(profile));
+      return profile;
+    } catch (e) {
+      _profileFailed = true;
+      if (!isOfflineError(e)) rethrow;
+      final cached = await ProfileCache.instance.load(uid);
+      if (cached == null) rethrow;
+      return cached;
+    }
+  }
+
+  /// بتقرا البروفايل المحفوظ على الجهاز وبتعرضه فورًا. لو مفيش نسخة
+  /// محفوظة (أول تشغيل) مفيش حاجة بتحصل، والشاشة بتستنى السيرفر.
+  Future<void> _primeProfileCache(String uid) async {
+    if (_fastProfile?.id == uid) return;
+    final cached = await ProfileCache.instance.load(uid);
+    if (!mounted || _user?.id != uid) return;
+    if (cached == null || !cached.onboarded) return;
+    setState(() => _fastProfile = cached);
+  }
+
+  void _loadProfile({bool force = false}) {
+    final user = _user;
+    // الطلب في الطريق أو وصل خلاص؟ مفيش داعي نطلبه تاني.
+    //
+    // ليه: كل إعادة طلب كانت بتعمل future جديد، والـFutureBuilder بيرجع
+    // لحالة «لسه» لحظة، فالقايمة تتشال وتتبني من الأول وتطلب نفس استعلام
+    // المحادثات تاني — ده كان مصدر النداء المكرر في أول تحميل.
+    // (المحاولة الفاشلة أو الطلب الصريح بـforce بيكمّلوا عادي.)
+    if (!force && user != null && _profileFuture != null && !_profileFailed) {
+      return;
+    }
+    _profileFuture = user == null ? null : _profileWithCache(user.id);
+    unawaited(AutoDownloadSettings.instance.load());
+    if (user == null) {
+      _fastProfile = null;
+    } else {
+      unawaited(_primeProfileCache(user.id));
+    }
+    if (user != null) {
+      // الكود لسه ما اتفعّلش؟ لو السؤال نفسه فشل بسبب الشبكة، مش بنقفل
+      // التطبيق: بنكمّل ونعيد السؤال أول ما النت يرجع.
+      _inviteFuture ??= _auth.inviteActivated().catchError((Object e) {
+        if (isOfflineError(e)) return true;
+        throw e;
+      }).whenComplete(() => unawaited(PerfLog.mark('boot_invite')));
+      unawaited(_loadDownloadSettings());
+    }
+
+    // إشعارات الرسايل بتشتغل مع وجود مستخدم، وبتتقفل مع الخروج.
+    //
+    // نبضة الحضور كمان: مالك واحد بس (PresenceService) بيقول للسيرفر
+    // "أنا هنا" كل 20 ثانية، في المقدمة وفي الخلفية، عشان السيرفر ما يبعتش
+    // FCM لمستخدم شغال — ودي أهم حاجة في منع الإشعار المكرر.
+    if (user == null) {
+      unawaited(UserRealtime.instance.useUser(null));
+      DeliveryMarker.instance.stop();
+      unawaited(NotificationService.instance.stop());
+      // مكالمات: بطلنا نسمع قناة المستخدم مع الخروج
+      unawaited(CallService.instance.stopListening());
+      // صور البروفايل: بنبطّل الاشتراك ونفضّي اللي معانا
+      AvatarStore.instance.stop();
+      // (٢) إلغاء توكن الإشعارات هنا كمان: الخروج ممكن يحصل من غير شاشة
+      // البروفايل (انتهاء جلسة، حذف حساب)، وكان الجهاز يفضل يستقبل
+      // إشعارات حساب خرج منه.
+      unawaited(PushService.instance.unregister(_repository));
+      PresenceService.instance.stop();
+      // الخروج بيمسح كاش الرسايل وطابور الإرسال: من غير كده حساب تاني
+      // على نفس الجهاز بيشوف كاش الأول، وممكن يبعت رسايله المستنية.
+      LocalMessageStore.currentUser = null;
+      // الكاش نفسه مش بيتمسح (بقى لكل مستخدم لوحده)، بس المؤشر بيتصفّر
+      // عشان لو حساب تاني دخل، مجلده هو اللي يتقرأ.
+      MediaCache.instance.resetScope();
+      unawaited(Outbox.instance.clearAll());
+      unawaited(LocalMessageStore.clearAllUsers());
+    } else {
+      LocalMessageStore.currentUser = user.id;
+      MediaCache.instance.resetScope();
+      unawaited(Outbox.instance.useUser(user.id));
+      unawaited(NotificationService.instance.start(uid: user.id, repository: _repository));
+      // القفل بيتبع الحساب اللي فعّله: حساب تاني على نفس الجهاز بيصفّره
+      // بدل ما يقفله على رقم مش بتاعه.
+      unawaited(AppLockService.instance.bindAccount(user.id));
+      // بلاغ التسليم: «الرسالة وصلت لجهازي» — من غيرها العلامة التانية
+      // في واتساب (✓✓ رمادي) ملهاش مصدر حقيقة.
+      DeliveryMarker.instance.start(repository: _repository, uid: user.id);
+      PresenceService.instance.start(() => _repository.touchLastSeen());
+      // مكالمات: قناة المستخدم هي اللي بتوصل عليها المكالمات الواردة حتى
+      // لو التطبيق مفتوح على شاشة تانية.
+      unawaited(CallService.instance.listenForIncoming());
+      // شاشة المكالمة الواردة من النظام (CallKit): من غير السماع ده،
+      // «قبول» و«رفض» من الإشعار مش بيوصلوا للتطبيق خالص.
+      unawaited(CallKitService.instance.init());
+      AvatarStore.instance.start(_repository);
+      unawaited(UserRealtime.instance.useUser(user.id));
+    }
+  }
+
+  /// القفل اتفتح أو اتقفل: الحضور يتبع الحالة.
+  void _onLockChanged() {
+    if (_user == null) return;
+    if (AppLockService.instance.isLocked) {
+      PresenceService.instance.stop();
+    } else {
+      PresenceService.instance.start(() => _repository.touchLastSeen());
+    }
+  }
+
+  Future<void> _loadDownloadSettings() async {
+    try {
+      await _repository.loadPrivacySettings();
+    } catch (_) {
+      // Manual downloads must remain available without server preferences.
+    }
+  }
+
+  @override
+  void dispose() {
+    unawaited(_networkSub?.cancel());
+    _sub?.cancel();
+    _recoverySub?.cancel();
+    PresenceService.instance.stop();
+    AppLockService.instance.locked.removeListener(_onLockChanged);
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  /// (١) الحضور بيتوقف في الخلفية: «أنا هنا» والتطبيق مقفول كانت بتمنع
+  /// السيرفر من إرسال إشعار للمستخدم — يعني إشعارات ضايعة وهو مش شايف
+  /// حاجة. وفي الرجوع للمقدمة بنشغّلها تاني وبنعيد تسجيل التوكن لو فشل.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_user == null) return;
+    // المكالمات: قراءة الجدول للمكالمة الواردة بتشتغل في المقدمة بس.
+    CallService.instance.setForeground(state == AppLifecycleState.resumed);
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      PresenceService.instance.stop();
+    } else if (state == AppLifecycleState.resumed) {
+      PresenceService.instance.start(() => _repository.touchLastSeen());
+      unawaited(PushService.instance.retryIfNeeded());
+    }
+  }
+
+  /// تغيير مقاس النافذة أو الدوران.
+  ///
+  /// المشكلة اللي ده بيعالجها: على الويب، لما يتغيّر المقاس والمحرك يمسح
+  /// الكانفس ويعيد القياس، أحيانًا مفيش إطار جديد بيتطلب — لأن الشجرة
+  /// نفسها مش متغيّرة (شات مفتوح أو شيت فوق الشاشة). النتيجة: كانفس فاضي
+  /// (شاشة سودا) لحد ما الصفحة تتعمل لها reload.
+  ///
+  /// `scheduleFrame` بيطلب إطار صريح، فالمحرك بيرسم الشجرة الحالية على
+  /// المقاس الجديد من غير ما نفقد أي حالة (نص مكتوب، سكرول، أو شيت مفتوح).
+  /// بنكررها مرة بعد ما المتصفح يخلّص الـlayout، لأن بعض المتصفحات بتغيّر
+  /// المقاس على مرحلتين.
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    final binding = WidgetsBinding.instance;
+    binding.scheduleFrame();
+    unawaited(Future<void>.delayed(const Duration(milliseconds: 120), () { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+      if (!mounted) return;
+      WidgetsBinding.instance.scheduleFrame();
+    }));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final user = _user;
+    if (user == null) {
+      return SignInScreen(
+        auth: _auth,
+        notice: _sessionEnded
+            ? 'جلستك خلصت — ادخل تاني بنفس الإيميل وكلمة السر.'
+            : null,
+      );
+    }
+
+    return FutureBuilder<AppUser?>(
+      future: _profileFuture,
+      builder: (context, snap) {
+        final loaded = snap.connectionState == ConnectionState.done;
+        if (loaded && snap.hasError) {
+          return _ErrorScreen(
+            message: isOfflineError(snap.error!)
+                ? 'مفيش نت — مش قادرين نحمّل بيانات حسابك. جرّب تاني أول ما الشبكة ترجع.'
+                : AuthService.arabicError(snap.error!),
+            onRetry: () => setState(() => _loadProfile(force: true)),
+          );
+        }
+        final profile = loaded ? snap.data : null;
+        if (loaded && (profile == null || !profile.onboarded)) {
+          return ProfileSetupScreen(
+            repository: _repository,
+            authUser: user,
+            onCreated: () => setState(() => _loadProfile(force: true)),
+          );
+        }
+
+        // البروفايل لسه في السكة: لو فيه نسخة محفوظة على الجهاز بنفتح
+        // القايمة بيها على طول. القايمة في نفس مكان الشجرة في الحالتين،
+        // فحالتها (وسكرولها) ما بتتبنيش من الأول لما البيانات توصل.
+        final me = profile ?? _fastProfile;
+        if (me == null || me.id != user.id) {
+          return const _LoadingScreen();
+        }
+
+        return FutureBuilder<bool?>(
+          future: _inviteFuture,
+          builder: (context, invite) {
+            if (_invitePromptHandledFor != user.id &&
+                invite.connectionState == ConnectionState.done &&
+                invite.data == false) {
+              return Scaffold(
+                body: SafeArea(
+                  child: InviteCodePrompt(
+                    repository: _repository,
+                    subtitle: 'فعّل الكود عشان تبدأ محادثات. لو الكود مش معاك، تقدر تدخله من الإعدادات بعدين.',
+                    onDone: (_) => setState(() => _invitePromptHandledFor = user.id),
+                  ),
+                ),
+              );
+            }
+            return ChatListScreen(
+              repository: _repository,
+              auth: _auth,
+              me: me,
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+/// شاشة الانتظار.
+///
+/// كانت حلقة تحميل صغيرة على شاشة فاضية: أول ما غلاف HTML (اللي فيه
+/// اللوجو والاسم) بيختفي عند أول إطار من Flutter، المستخدم كان بيشوف
+/// شاشة سودا بلا أي هوية لحد ما البروفايل يرجع من السيرفر. الشكل هنا
+/// نسخة طبق الأصل من الغلاف اللي في web/index.html، فمفيش أي فرق بيبان
+/// في التسليم بين الاتنين.
+class _LoadingScreen extends StatefulWidget {
+  const _LoadingScreen();
+
+  @override
+  State<_LoadingScreen> createState() => _LoadingScreenState();
+}
+
+class _LoadingScreenState extends State<_LoadingScreen> {
+  Timer? _slowTimer;
+  bool _slow = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // مش حركة: ده نص بيظهر لو الانتظار طال، عشان المستخدم يعرف إن فيه
+    // حاجة بتحصل ببطء بدل ما يفضل قاعد على شاشة ساكتة.
+    _slowTimer = Timer(const Duration(seconds: 10), () { // design-lint: ok (مؤقت أو مهلة، مش حركة)
+      if (mounted) setState(() => _slow = true);
+    });
+  }
+
+  @override
+  void dispose() {
+    _slowTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Center(
+        child: Padding(
+          padding: EdgeInsets.symmetric(horizontal: context.spacing.xl),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              AppLogo(size: 64, color: context.colors.primary),
+              SizedBox(height: context.spacing.sm),
+              Text(appBranding.appName, style: context.texts.titleLarge),
+              SizedBox(height: context.spacing.xl),
+              SizedBox(
+                width: 38,
+                height: 38,
+                child: CircularProgressIndicator(
+                  strokeWidth: 3,
+                  color: context.colors.primary,
+                ),
+              ),
+              SizedBox(height: context.spacing.lg),
+              Text(
+                _slow
+                    ? 'بنجهّز التطبيق… التحميل بياخد وقت أطول من المعتاد.'
+                    : 'بنجهّز التطبيق…',
+                textAlign: TextAlign.center,
+                style: context.texts.bodySmall,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ErrorScreen extends StatelessWidget {
+  const _ErrorScreen({required this.message, required this.onRetry});
+
+  final String message;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(Space.u24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.error_outline, size: 48, color: Theme.of(context).colorScheme.error),
+              const SizedBox(height: Space.u12),
+              Text(message, textAlign: TextAlign.center),
+              const SizedBox(height: Space.u16),
+              FilledButton(onPressed: onRetry, child: const Text('جرّب تاني')),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+

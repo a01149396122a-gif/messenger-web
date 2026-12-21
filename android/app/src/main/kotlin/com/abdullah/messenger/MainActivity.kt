@@ -1,0 +1,507 @@
+package com.abdullah.messenger
+
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import io.flutter.embedding.android.FlutterFragmentActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+
+// FlutterFragmentActivity مش FlutterActivity: بلجن البصمة (local_auth) بيبني
+// BiometricPrompt جوه Fragment، والـ Prompt ده مش بيشتغل على Activity عادية.
+class MainActivity : FlutterFragmentActivity() {
+    private var pendingResult: MethodChannel.Result? = null
+    private var pendingPermission: String? = null
+
+    // مشاركة أو لينك جاي من بره التطبيق ولسه ما اتقراش من Dart.
+    private var pendingIncoming: Map<String, Any?>? = null
+    private var incomingChannel: MethodChannel? = null
+
+    // قناة الاستيراد من الموبايل: طلب إذن التخزين على أندرويد 9 وأقدم.
+    private var pendingPermissionResult: MethodChannel.Result? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        createNotificationChannel()
+        // التطبيق اتفتح من «شارك مع رسايل» أو من لينك: بنحتفظ بالطلب لحد
+        // ما الواجهة تجهز وتطلبه. على إعادة البناء (دوران الشاشة) مبنقراهوش
+        // تاني، وإلا نفس المشاركة تتفتح مرتين.
+        if (savedInstanceState == null) {
+            pendingIncoming = IncomingIntent.read(this, intent)
+        }
+        // صورة التطبيق في «التطبيقات الحديثة» بتفضح المحادثات لو حد شاف
+        // الشاشة. أندرويد 13+ فيه مفتاح رسمي بيخلي النظام يحتفظ بلقطة
+        // محايدة؛ وقبله بنغطي الشاشة بـ FLAG_SECURE وقت ما التطبيق في
+        // الخلفية بس (شوف onPause/onResume) عشان اللقطات جوه التطبيق
+        // تفضل شغالة.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            setRecentsScreenshotEnabled(false)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val payload = IncomingIntent.read(this, intent) ?: return
+        pendingIncoming = payload
+        // التطبيق شغال بالفعل: بنبلّغ الواجهة على طول بدل ما نستنى إعادة فتح.
+        incomingChannel?.invokeMethod("incoming", payload)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // أندرويد 12 وتحت: من غير FLAG_SECURE وقت الخلفية، لقطة «الحديثة»
+        // بتتصور والمحادثات باينة فيها.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    // لو الـ Activity اتعاد بناؤه (تغيير إعدادات/ثيم) وحوار إذن النظام لسه
+    // مفتوح، النتيجة بتضيع وDart بيفضل مستني. بنرجّع خطأ فورًا بدل التعليق.
+    override fun onDestroy() {
+        pendingResult?.error(
+            "activity_destroyed",
+            "the activity was recreated while a permission dialog was open",
+            null,
+        )
+        pendingResult = null
+        pendingPermission = null
+        super.onDestroy()
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        // قناة الاستيراد من الموبايل: فضلت موجودة زي ما هي عشان الشيت
+        // بتاع الاستيراد بيستخدمها، والقناة التانية بتاعة الأذونات فوق.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "messenger/app_settings")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "mediaNetwork" -> result.success(mediaNetwork())
+                    "needsStoragePermission" -> result.success(needsStoragePermission())
+                    "hasStoragePermission" -> result.success(hasStoragePermission())
+                    "requestStoragePermission" -> requestStoragePermissionLegacy(result)
+                    "openAppSettings" -> {
+                        openAppSettings()
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+            .setMethodCallHandler { call, result -> handleCall(call, result) }
+
+        // اللي جاي من بره: مشاركة من تطبيق تاني أو لينك محادثة.
+        val incoming = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, INCOMING_CHANNEL)
+        incomingChannel = incoming
+        incoming.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "take" -> {
+                    val payload = pendingIncoming
+                    pendingIncoming = null
+                    result.success(payload)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        // حفظ الصورة/الفيديو في المعرض، ومشاركتها عبر شيت النظام.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MEDIA_IO_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "saveMedia" -> result.success(
+                        MediaIo.save(
+                            this,
+                            call.argument<String>("path"),
+                            call.argument<String>("name"),
+                            call.argument<String>("mime"),
+                        )
+                    )
+                    "shareMedia" -> result.success(
+                        MediaIo.share(
+                            this,
+                            call.argument<String>("path"),
+                            call.argument<String>("name"),
+                            call.argument<String>("mime"),
+                            call.argument<String>("text"),
+                        )
+                    )
+                    "shareText" -> result.success(
+                        MediaIo.shareText(this, call.argument<String>("text"))
+                    )
+                    else -> result.notImplemented()
+                }
+            }
+
+        // قناة التحديث: التطبيق بينزّل الـAPK بنفسه، وهنا بنسلّمه للمثبّت.
+        // الفصل ده مقصود: التنزيل والتحقق في Dart، والـIntent والـFileProvider
+        // في Kotlin لأنهم محتاجين سياق أندرويد.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, UPDATE_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "canInstall" -> result.success(UpdateInstaller.hasInstallPermission(this))
+                    "openInstallSettings" ->
+                        result.success(UpdateInstaller.openInstallSettings(this))
+                    "install" -> {
+                        val (outcome, detail) =
+                            UpdateInstaller.install(this, call.argument<String>("path"))
+                        result.success(mapOf("outcome" to outcome, "detail" to detail))
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun mediaNetwork(): String? {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return null
+        val network = manager.activeNetwork ?: return null
+        val info = manager.getNetworkCapabilities(network) ?: return null
+        return when {
+            info.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            info.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    if (info.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING)) "mobile" else "roaming"
+                } else {
+                    @Suppress("DEPRECATION")
+                    if (manager.activeNetworkInfo?.isRoaming == false) "mobile" else "roaming"
+                }
+            }
+            else -> null
+        }
+    }
+
+    // قناة الأذونات: الحالة، الطلب، وفتح إعدادات النظام.
+    //
+    // ليه native؟ لأن «مرفوض نهائيًا» في أندرويد معناها
+    // shouldShowRequestPermissionRationale = false، وده مش متاح من
+    // Dart من غير بلجن. وفتح إعدادات التطبيق محتاج Intent كمان.
+    private fun handleCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "status" -> result.success(statusOf(call.argument<String>("permission")))
+            "request" -> requestPermission(call.argument<String>("permission"), result)
+            "openAppSettings" -> {
+                openAppSettings()
+                result.success(true)
+            }
+            "openNotificationSettings" -> {
+                openNotificationSettings()
+                result.success(true)
+            }
+            "openAutostart" -> result.success(openAutostart())
+            // الضبط الذاتي: إعفاء البطارية بزرار واحد، وفحص الشاشة الكاملة،
+            // وتشغيل الخدمة الأمامية وقت المكالمة.
+            "isIgnoringBatteryOptimizations" -> result.success(isIgnoringBatteryOptimizations())
+            "requestIgnoreBatteryOptimizations" -> {
+                requestIgnoreBatteryOptimizations()
+                result.success(true)
+            }
+            "canUseFullScreenIntent" -> result.success(canUseFullScreenIntent())
+            "startCallForegroundService" -> result.success(startCallForegroundService())
+            "stopCallForegroundService" -> result.success(stopCallForegroundService())
+            "deviceInfo" -> result.success(deviceInfo())
+            else -> result.notImplemented()
+        }
+    }
+
+    // null معناها: الإذن ده مش محتاج طلب على النسخة دي من أندرويد.
+    private fun requiredPermission(name: String?): String? {
+        return when (name) {
+            "microphone" -> Manifest.permission.RECORD_AUDIO
+            // الكاميرا معلنة في المانيفست (بتیجي من بلجن المكالمات)، وأندرويد
+            // بيرفض استدعاء كاميرا النظام لو الإذن مش متاخد.
+            "camera" -> Manifest.permission.CAMERA
+            // أندرويد 13+ بيستخدم منتقي صور النظام اللي مش محتاج إذن.
+            "photos" ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    null
+                } else {
+                    Manifest.permission.READ_EXTERNAL_STORAGE
+                }
+            "notifications" ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    Manifest.permission.POST_NOTIFICATIONS
+                } else {
+                    null
+                }
+            else -> null
+        }
+    }
+
+    private fun statusOf(name: String?): String {
+        val permission = requiredPermission(name) ?: return GRANTED
+        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
+            return GRANTED
+        }
+        // لو النظام مش هيعرض حوار تاني، يبقى مقفول نهائيًا (أو لسه ما اتسألناش،
+        // والجانب الـ Dart بيفرّق بين الحالتين بعدد مرات السؤال).
+        return if (shouldShowRequestPermissionRationale(permission)) DENIED else PERMANENTLY_DENIED
+    }
+
+    private fun requestPermission(name: String?, result: MethodChannel.Result) {
+        val permission = requiredPermission(name)
+        if (permission == null) {
+            result.success(GRANTED)
+            return
+        }
+        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
+            result.success(GRANTED)
+            return
+        }
+        // طلب واحد في نفس الوقت: الثاني بيفشل بهدوء بدل ما يعلّق.
+        if (pendingResult != null) {
+            result.error("busy", "another permission request is in progress", null)
+            return
+        }
+        pendingResult = result
+        pendingPermission = name
+        requestPermissions(arrayOf(permission), REQUEST_CODE)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == STORAGE_REQUEST_CODE) {
+            val storageResult = pendingPermissionResult
+            pendingPermissionResult = null
+            storageResult?.success(
+                grantResults.isNotEmpty() &&
+                    grantResults[0] == PackageManager.PERMISSION_GRANTED
+            )
+            return
+        }
+        if (requestCode != REQUEST_CODE) return
+        val result = pendingResult ?: return
+        val name = pendingPermission
+        pendingResult = null
+        pendingPermission = null
+        val granted =
+            grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        result.success(if (granted) GRANTED else statusOf(name))
+    }
+
+    // هل النظام مستثني التطبيق من تحسين البطارية؟
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        return try {
+            val power = getSystemService(PowerManager::class.java) ?: return false
+            power.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // حوار النظام بتاع الإعفاء — بيفتح على طول، من غير أي خطوة زيادة.
+    private fun requestIgnoreBatteryOptimizations() {
+        try {
+            val intent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName"),
+            )
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        } catch (_: Exception) {
+            // بعض الشركات (زي XOS) بتشيل الحوار ده: بنفتح إعدادات التطبيق.
+            openAppSettings()
+        }
+    }
+
+    // أندرويد ١٤+ بيقفل الشاشة الكاملة لإشعار المكالمة لو الإذن ده مقفول.
+    // أقل من ١٤ مفيش شرط، فبترجع true.
+    private fun canUseFullScreenIntent(): Boolean {
+        if (Build.VERSION.SDK_INT < 34) return true
+        return try {
+            val manager = getSystemService(NotificationManager::class.java) ?: return true
+            manager.canUseFullScreenIntent()
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun startCallForegroundService(): Boolean {
+        return try {
+            val intent = Intent(this, CallForegroundService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun stopCallForegroundService(): Boolean {
+        return try {
+            stopService(Intent(this, CallForegroundService::class.java))
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun openAppSettings() {
+        try {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:$packageName"),
+            )
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        } catch (_: Exception) {
+            // مفيش حاجة تانية نعملها لو النظام رفض
+        }
+    }
+
+    private fun openNotificationSettings() {
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            } else {
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName"),
+                )
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        } catch (_: Exception) {
+            openAppSettings()
+        }
+    }
+
+    // شاشة التشغيل التلقائي مش موحّدة في أندرويد: كل شركة ليها شاشتها.
+    // بنجرّب المعروفة، ولو مفيش، بنفتح إعدادات التطبيق.
+    private fun openAutostart(): Boolean {
+        val candidates = listOf(
+            ComponentName(
+                "com.miui.securitycenter",
+                "com.miui.permcenter.autostart.AutoStartManagementActivity",
+            ),
+            ComponentName(
+                "com.huawei.systemmanager",
+                "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity",
+            ),
+            ComponentName(
+                "com.coloros.safecenter",
+                "com.coloros.safecenter.permission.startup.StartupAppListActivity",
+            ),
+            ComponentName(
+                "com.oppo.safe",
+                "com.oppo.safe.permission.startup.StartupAppListActivity",
+            ),
+            ComponentName(
+                "com.vivo.permissionmanager",
+                "com.vivo.permissionmanager.activity.BgStartUpManagerActivity",
+            ),
+            ComponentName(
+                "com.samsung.android.lool",
+                "com.samsung.android.sm.ui.battery.BatteryActivity",
+            ),
+        )
+        for (component in candidates) {
+            try {
+                val intent = Intent().apply {
+                    setComponent(component)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+                return true
+            } catch (_: Exception) {
+                // الشاشة دي مش موجودة على الجهاز ده — بنجرّب اللي بعدها
+            }
+        }
+        openAppSettings()
+        return false
+    }
+
+    private fun deviceInfo(): Map<String, Any> {
+        return mapOf(
+            "manufacturer" to (Build.MANUFACTURER ?: ""),
+            "brand" to (Build.BRAND ?: ""),
+            "model" to (Build.MODEL ?: ""),
+            "sdk" to Build.VERSION.SDK_INT,
+        )
+    }
+
+    // قناة الإشعارات لازم تكون موجودة قبل أي إشعار ييجي، وإلا أندرويد
+    // بيرمي الإشعار في قناة عامة من غير صوت ولا بانر.
+    private fun needsStoragePermission(): Boolean =
+        Build.VERSION.SDK_INT in Build.VERSION_CODES.N..Build.VERSION_CODES.P
+
+    private fun hasStoragePermission(): Boolean {
+        if (!needsStoragePermission()) return true
+        return checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestStoragePermissionLegacy(result: MethodChannel.Result) {
+        if (!needsStoragePermission() || hasStoragePermission()) {
+            result.success(true)
+            return
+        }
+        if (pendingPermissionResult != null) {
+            // طلب واحد بس في المرة: التاني بيرد بحالته الحالية.
+            result.success(hasStoragePermission())
+            return
+        }
+        pendingPermissionResult = result
+        requestPermissions(
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE),
+            STORAGE_REQUEST_CODE
+        )
+    }
+
+
+    // قناة الإشعارات لازم تكون موجودة قبل أي إشعار ييجي، وإلا أندرويد
+    // بيرمي الإشعار في قناة عامة من غير صوت ولا بانر.
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                "messages_channel",
+                "الرسائل",
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = "إشعارات الرسايل الجديدة"
+            }
+            getSystemService(NotificationManager::class.java)
+                ?.createNotificationChannel(channel)
+        }
+    }
+
+    companion object {
+        private const val UPDATE_CHANNEL = "messenger/update"
+        private const val MEDIA_IO_CHANNEL = "messenger/media_io"
+        private const val INCOMING_CHANNEL = "messenger/incoming"
+        private const val CHANNEL = "messenger/permissions"
+        private const val REQUEST_CODE = 4310
+        // قناة الاستيراد من الموبايل (أندرويد 9 وأقدم)
+        private const val STORAGE_REQUEST_CODE = 4712
+        private const val GRANTED = "granted"
+        private const val DENIED = "denied"
+        private const val PERMANENTLY_DENIED = "permanentlyDenied"
+    }
+}

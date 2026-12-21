@@ -1,0 +1,961 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import '../../data/network_status.dart';
+import '../../data/permission_service.dart';
+import '../../theme/design_tokens.dart';
+import '../../widgets/design/pressable.dart';
+import '../common/user_avatar.dart';
+import '../permissions/permission_prompt.dart';
+import 'call_service.dart';
+import '../../design/numerals.dart';
+
+/// شاشة المكالمة: صادرة / واردة / جارية / انتهت.
+///
+/// [CallScreen] بتربط الشاشة بالخدمة، و[CallView] هي الواجهة نفسها (بتاخد
+/// الحالة والزرار كمعاملات) عشان تتختبر وتتصوّر من غير جهاز.
+///
+/// ملاحظة خط مهمة: مفيش أي `fontFamily` مكتوب هنا. الخط بييجي من ثيم
+/// التطبيق، فلو الثيم اتغيّر لخط النظام الشاشة بتتغير معاه من غير أي تعديل.
+/// هل إذن المايك مطلوب في المرحلة دي من المكالمة؟
+///
+/// `outgoing`: المستخدم دوس «اتصال» — بنطلب الإذن قبل ما الصوت يبدأ.
+/// `connecting`: الطرف التاني رد (أو المكالمة اتقبلت من إشعار) — الصوت بيبدأ هنا.
+/// `incoming`: لسه بيرن؛ ممنوع نحط حوار إذن على شاشة رنين.
+bool micNeededAt(CallPhase phase) =>
+    phase == CallPhase.outgoing || phase == CallPhase.connecting;
+
+class CallScreen extends StatefulWidget {
+  const CallScreen({super.key});
+
+  @override
+  State<CallScreen> createState() => _CallScreenState();
+}
+
+class _CallScreenState extends State<CallScreen> {
+  late CallUiState _state;
+  StreamSubscription<CallUiState>? _sub;
+  Timer? _closeTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _state = CallService.instance.state;
+    _sub = CallService.instance.states.listen(_onState);
+    // حالة الشبكة: الشاشة بتقول «بيحاول يعيد الاتصال» لما النت يقطع.
+    NetworkStatus.instance.start();
+    // ممكن الشاشة تتفتح على مكالمة اتقبلت من إشعار النظام.
+    _maybeVerifyMic(_state);
+  }
+
+  /// المكالمة اللي اتأكدنا لإذن المايك فيها (مرة واحدة لكل مكالمة).
+  String? _micVerifiedFor;
+
+  /// طلب إذن المايك في أول لحظة المكالمة بتحتاجه فعلًا.
+  ///
+  /// قبل كده الطلب كان بيحصل في `initState` بس لو الشاشة فتحت والمرحلة
+  /// `connecting` ساعتها. المكالمة الصادرة بتفتح على `outgoing` والواردة
+  /// على `incoming`، ففي الحالتين الطبيعيتين الطلب **مكانش بيحصل أبدًا**:
+  /// `getUserMedia` كان بيفشل، والمستخدم يشوف «الميكروفون مش شغال» وزرار
+  /// «جرّب المايك تاني» بيعيد المحاولة من غير ما يطلب الإذن — يعني ماكانش
+  /// فيه طريق للصوت غير إعدادات النظام بإيد المستخدم.
+  void _maybeVerifyMic(CallUiState state) {
+    if (!micNeededAt(state.phase)) return;
+    final id = state.callId ?? '';
+    if (_micVerifiedFor == id) return;
+    _micVerifiedFor = id;
+    unawaited(_verifyMicForOngoing());
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    _closeTimer?.cancel();
+    super.dispose();
+  }
+
+  /// بتتأكد من إذن الميكروفون وبترجّع هل نقدر نكمل ولا لأ.
+  ///
+  /// قبل كده كانت بتبلع النتيجة، فالمستخدم يرفض الميكروفون والمكالمة تتقبل
+  /// والطرف التاني يسمع سكوت. دلوقتي مفيش قبول من غير إذن.
+  /// مكالمة اتقبلت من إشعار النظام: لو الميكروفون مرفوض بنقفل بدل سكوت.
+  Future<void> _verifyMicForOngoing() async {
+    final allowed = await _ensureMic();
+    // المايك مرفوض مش سبب نقفل المكالمة: بنكمّل سماع بس.
+    if (!allowed) await CallService.instance.continueWithoutMic();
+  }
+
+  Future<bool> _ensureMic() async {
+    if (!mounted) return false;
+    try {
+      final outcome = await askForPermission(context, AppPermission.microphone);
+      switch (outcome) {
+        case PermissionOutcome.granted:
+          return true;
+        case PermissionOutcome.unsupported:
+          // منصة مفيهاش قناة أذونات (الويب): المتصفح بيطلب الإذن بنفسه
+          // وقت getUserMedia، فبنكمل.
+          return true;
+        case PermissionOutcome.denied:
+          if (mounted) _showMicBlocked(canOpenSettings: false);
+          return false;
+        case PermissionOutcome.blocked:
+          if (mounted) _showMicBlocked(canOpenSettings: true);
+          return false;
+      }
+    } catch (_) {
+      // قناة الأذونات مش موجودة (الويب) — نكمل والمتصفح يطلب بنفسه
+      return true;
+    }
+  }
+
+  /// «جرّب المايك تاني» بيطلب الإذن الأول لو لسه مرفوض.
+  ///
+  /// قبل كده كان بيعيد المحاولة على طول: لو الإذن مرفوض أو ما اتطلبش،
+  /// المحاولة بتفشل بنفس الشكل كل مرة والزرار بيبقى مالوش فايدة.
+  Future<void> _retryMediaWithPermission() async {
+    final allowed = await _ensureMic();
+    if (!allowed) return;
+    await CallService.instance.retryMedia();
+  }
+
+  void _showMicBlocked({required bool canOpenSettings}) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.showSnackBar(SnackBar(
+      content: const Text('الميكروفون مرفوض — لازم تسمح بيه عشان المكالمة تشتغل'),
+      action: canOpenSettings
+          ? SnackBarAction(
+              label: 'الإعدادات',
+              onPressed: () => unawaited(_openSettings()),
+            )
+          : null,
+    ));
+  }
+
+  Future<void> _openSettings() async {
+    try {
+      await PermissionService.instance.openSettings();
+    } catch (_) {
+      // الويب مفيش إعدادات تطبيق — المستخدم يفتحها من المتصفح
+    }
+  }
+
+  void _onState(CallUiState state) {
+    if (!mounted) return;
+    setState(() => _state = state);
+    // الانتقال لـ«بيتوصل»: هنا بالظبط الصوت بيبدأ، فدي اللحظة اللي إذن
+    // المايك لازم يكون فيها متأكد.
+    _maybeVerifyMic(state);
+    if (state.phase != CallPhase.ended) {
+      // مكالمة جديدة (إعادة محاولة) أو رجوع لمرحلة شغالة: مفيش قفل تلقائي.
+      _closeTimer?.cancel();
+      _closeTimer = null;
+      return;
+    }
+    _closeTimer?.cancel();
+    // فيه قرار للمستخدم (جرّب تاني/إعدادات/رسالة صوتية)؟ ما ينفعش نقفلها
+    // لوحدنا. شاشة الانتهاء العادية بس هي اللي بتقفل بعد ثانيتين.
+    if (state.offersAction) return;
+    _closeTimer = Timer(const Duration(seconds: 2), _close); // design-lint: ok (مؤقت أو مهلة، مش حركة)
+  }
+
+  /// بتقفل شاشة المكالمة وترجّع المستخدم لمكانه.
+  void _close() {
+    _closeTimer?.cancel();
+    _closeTimer = null;
+    // acknowledgeEnded بترجّع الخدمة لـidle، والـCallScreenHost بيشيل
+    // الشاشة من الـnavigator لما يوصل idle.
+    CallService.instance.acknowledgeEnded();
+  }
+
+  Future<void> _accept() async {
+    // إذن المايك مش شرط للقبول، وممنوع يتحول لرفض: ده كان بيكتب
+    // declined/declined على مكالمة المستخدم دوس فيها «قبول» وهو مش عارف.
+    // القبول بيتسجل الأول، وبعدها لو المايك فشل بنكمّل سماع بس.
+    await CallService.instance.acceptIncoming();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_state.phase == CallPhase.ended) {
+          _close();
+          return;
+        }
+        // الرجوع مش إلغاء والمكالمة لسه بترن: ضغطة رجوع بالغلط (أو إيماءة
+        // الرجوع في أندرويد) كانت بتلغي المكالمة قبل ما الـoffer يطلع.
+        if (_state.phase == CallPhase.outgoing) return;
+        unawaited(CallService.instance.hangUp());
+      },
+      child: CallView(
+        state: _state,
+        onAccept: () => unawaited(_accept()),
+        onDecline: () => unawaited(CallService.instance.declineIncoming()),
+        onHangUp: () => unawaited(CallService.instance.hangUp()),
+        onMute: CallService.instance.toggleMute,
+        onSpeaker: () => unawaited(CallService.instance.toggleSpeaker()),
+        onFallback: () {
+          // الاتصال فشل من غير relay: نرجع للمحادثة عشان يبعت رسالة صوتية.
+          CallService.instance.acknowledgeEnded();
+          Navigator.of(context).maybePop();
+        },
+        onRetry: () {
+          // الرنين فاضل شغال ومايك المتصل هو اللي فشل: بنعيد المايك على
+          // نفس المكالمة بدل ما نبدأ واحدة جديدة.
+          if (CallService.instance.mediaFailed) {
+            unawaited(_retryMediaWithPermission());
+            return;
+          }
+          final chatId = _state.chatId;
+          final peerId = _state.peerId;
+          if (chatId == null || peerId == null) return;
+          final peerName = _state.peerName;
+          CallService.instance.acknowledgeEnded();
+          unawaited(CallService.instance.startCall(
+            chatId: chatId,
+            calleeId: peerId,
+            peerName: peerName,
+          ));
+        },
+        onContinueWithoutMic: () {
+          unawaited(CallService.instance.continueWithoutMic());
+        },
+        onOpenSettings: () => unawaited(_openSettings()),
+        onClose: _close,
+      ),
+    );
+  }
+}
+
+/// الواجهة بس: بتعرض الحالة اللي بتاخدها، ومش بتعرف حاجة عن WebRTC.
+class CallView extends StatelessWidget {
+  const CallView({
+    super.key,
+    required this.state,
+    required this.onAccept,
+    required this.onDecline,
+    required this.onHangUp,
+    required this.onMute,
+    required this.onSpeaker,
+    this.onFallback,
+    this.onRetry,
+    this.onContinueWithoutMic,
+    this.onOpenSettings,
+    this.onClose,
+  });
+
+  final CallUiState state;
+  final VoidCallback onAccept;
+  final VoidCallback onDecline;
+  final VoidCallback onHangUp;
+  final VoidCallback onMute;
+  final VoidCallback onSpeaker;
+
+  /// لما الاتصال يفشل: زرار "ابعت رسالة صوتية بدلًا من كده".
+  final VoidCallback? onFallback;
+
+  /// إعادة المحاولة بعد فشل الاتصال.
+  final VoidCallback? onRetry;
+
+  /// «استمر بدون مايك»: نسمع الطرف التاني بس.
+  final VoidCallback? onContinueWithoutMic;
+
+  /// فتح إعدادات النظام (إذن الميكروفون مثلاً).
+  final VoidCallback? onOpenSettings;
+
+  /// إغلاق شاشة المكالمة والرجوع.
+  final VoidCallback? onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    final typo = context.typography;
+    final name = state.peerName.isNotEmpty ? state.peerName : 'مكالمة صوتية';
+    final isActive = state.phase == CallPhase.active;
+    final ended = state.phase == CallPhase.ended || state.phase == CallPhase.idle;
+    final ringing = state.phase == CallPhase.outgoing ||
+        state.phase == CallPhase.connecting ||
+        state.phase == CallPhase.incoming;
+    final note = state.note.isNotEmpty ? state.note : _defaultNote(state.phase);
+    final canToggleSpeaker = CallService.instance.supportsSpeakerToggle;
+
+    return Scaffold(
+      // المواصفة: خلفية موحدة غامقة (mediaCanvas) في الوضعين، عشان الأزرار
+      // تبان والنص يبقى مقروء ليلاً.
+      backgroundColor: c.callCanvas,
+      body: SafeArea(
+        child: ValueListenableBuilder<bool>(
+          valueListenable: NetworkStatus.instance.online,
+          builder: (context, online, _) {
+            final offline = !online && !ended;
+            final statusLine =
+                offline ? 'بيحاول يعيد الاتصال' : (isActive ? 'جارية' : note);
+            final showQuality =
+                offline || (isActive && state.quality != CallQuality.unknown);
+            final quality = offline ? CallQuality.poor : state.quality;
+
+            return Center(
+              child: ConstrainedBox(
+                // على الويب عمود متمركز بأقصى عرض maxWidthForm.
+                constraints: const BoxConstraints(maxWidth: Layout.maxWidthForm),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: Space.u24),
+                  child: Column(
+                    children: <Widget>[
+                      const SizedBox(height: Space.u28),
+                      if (showQuality)
+                        _QualityPill(quality: quality)
+                      else
+                        const SizedBox(height: Space.u28),
+                      const SizedBox(height: Space.u12),
+                      Text(
+                        name,
+                        textAlign: TextAlign.center,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: typo.displayTitle.copyWith(color: c.onMedia),
+                      ),
+                      const SizedBox(height: Space.u8),
+                      // نص الحالة بيدخل بـfade وحركة صغيرة لما المرحلة تتغير (صف ٣٣).
+                      TweenAnimationBuilder<double>(
+                        key: ValueKey<CallPhase>(state.phase),
+                        tween: Tween<double>(begin: 0, end: 1),
+                        duration: context.motion.normal,
+                        curve: context.motion.standardCurve,
+                        builder: (context, t, child) => Opacity(
+                          opacity: t,
+                          child: Transform.translate(
+                            offset: Offset(0, Space.u4 * (1 - t)),
+                            child: child,
+                          ),
+                        ),
+                        child: Text(
+                          statusLine,
+                          textAlign: TextAlign.center,
+                          style: typo.subtitle.copyWith(color: c.onMediaDim),
+                        ),
+                      ),
+                      if (isActive || (ended && state.duration > Duration.zero)) ...<Widget>[
+                        const SizedBox(height: Space.u8),
+                        Text(
+                          formatCallDuration(state.duration),
+                          // التايمر دايمًا ltr وأرقام ثابتة العرض عشان ما يهزش.
+                          textDirection: TextDirection.ltr,
+                          style: typo.chatTitle.copyWith(
+                            color: c.onMedia,
+                            fontFeatures: const <FontFeature>[
+                              FontFeature.tabularFigures(),
+                            ],
+                          ),
+                        ),
+                      ],
+                      Expanded(
+                        child: Center(
+                          child: _Avatar(
+                            state: state,
+                            name: name,
+                            ringing: ringing,
+                          ),
+                        ),
+                      ),
+                      if (!ended && state.micError.isNotEmpty)
+                        _WarningBar(
+                          message: state.micError,
+                          actionLabel:
+                              onOpenSettings != null ? 'افتح الإعدادات' : null,
+                          onAction: onOpenSettings,
+                        ),
+                      if (!ended && state.turnUnavailable)
+                        _WarningBar(
+                          message: 'المكالمة ممكن تفشل على شبكات مقفولة',
+                        ),
+                      // الخيارين مش مربوطين بنجاح الاتصال: بيظهروا في أي مرحلة
+                      // فيها مكالمة لسه مفتوحة (بيرن/بيتوصل/جارية).
+                      if (!ended && state.micError.isNotEmpty) ...<Widget>[
+                        const SizedBox(height: Space.u12),
+                        Wrap(
+                          alignment: WrapAlignment.center,
+                          spacing: Space.u10,
+                          runSpacing: Space.u8,
+                          children: <Widget>[
+                            if (onRetry != null)
+                              FilledButton.icon(
+                                onPressed: onRetry,
+                                icon: const Icon(Icons.refresh_rounded),
+                                label: const Text('جرّب المايك تاني'),
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: c.primary,
+                                  foregroundColor: c.onPrimary,
+                                ),
+                              ),
+                            if (onContinueWithoutMic != null)
+                              OutlinedButton.icon(
+                                onPressed: onContinueWithoutMic,
+                                icon: const Icon(Icons.headset_off_rounded),
+                                label: const Text('استمر بدون مايك'),
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: c.onMedia,
+                                  side: BorderSide(color: c.onMediaBorder),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: Space.u16),
+                      ],
+                      if (ended)
+                        _EndedActions(
+                          state: state,
+                          onRetry: onRetry,
+                          onFallback: onFallback,
+                          onOpenSettings: onOpenSettings,
+                          onClose: onClose,
+                          onHangUp: onHangUp,
+                        )
+                      else
+                        _Buttons(
+                          state: state,
+                          showSpeaker: canToggleSpeaker,
+                          onAccept: onAccept,
+                          onDecline: onDecline,
+                          onHangUp: onHangUp,
+                          onMute: onMute,
+                          onSpeaker: onSpeaker,
+                        ),
+                      const SizedBox(height: Space.u28),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  static String _defaultNote(CallPhase phase) {
+    switch (phase) {
+      case CallPhase.outgoing:
+        return 'بيرن…';
+      case CallPhase.incoming:
+        return 'مكالمة صوتية واردة';
+      case CallPhase.connecting:
+        return 'بيتوصل…';
+      case CallPhase.active:
+        return '';
+      case CallPhase.ended:
+        return 'انتهت المكالمة';
+      case CallPhase.idle:
+        return '';
+    }
+  }
+}
+
+/// مدة المكالمة بصيغة mm:ss (وبتزيد ساعات لو المكالمة طالت).
+String formatCallDuration(Duration duration) {
+  final total = duration.inSeconds;
+  final hours = total ~/ 3600;
+  final minutes = (total % 3600) ~/ 60;
+  final seconds = total % 60;
+  final mm = minutes.toString().padLeft(2, '0');
+  final ss = seconds.toString().padLeft(2, '0');
+  if (hours > 0) {
+    return Ar.digits('${hours.toString().padLeft(2, '0')}:$mm:$ss');
+  }
+  return Ar.digits('$mm:$ss');
+}
+
+/// أفاتار المتصل محاط بحلقتين رفيعتين، بيتوسّعوا أثناء الرنين بس.
+class _Avatar extends StatefulWidget {
+  const _Avatar({
+    required this.state,
+    required this.name,
+    required this.ringing,
+  });
+
+  final CallUiState state;
+  final String name;
+
+  /// «بيرن / بيتوصل / واردة»: الحلقات بتتمدّد. «جارية»: بتثبت.
+  final bool ringing;
+
+  @override
+  State<_Avatar> createState() => _AvatarState();
+}
+
+class _AvatarState extends State<_Avatar> with SingleTickerProviderStateMixin {
+  late final AnimationController _pulse;
+  bool _shouldRun = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _pulse = AnimationController(vsync: this, duration: AppMotion.base.callPulse);
+    _pulse.addStatusListener((status) {
+      // حلقة واحدة تخلص وتبدأ تاني — مفيش `.repeat(` (ممنوع في التطبيق)،
+      // وبتتقفل خالص مع مفتاح تقليل الحركة.
+      if (status == AnimationStatus.completed && _shouldRun) {
+        _pulse.forward(from: 0);
+      }
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final motion = context.motion;
+    _pulse.duration = motion.callPulse;
+    _shouldRun = widget.ringing && !motion.locked;
+    if (_shouldRun && !_pulse.isAnimating) {
+      _pulse.forward(from: 0);
+    } else if (!_shouldRun && _pulse.isAnimating) {
+      _pulse.stop();
+      _pulse.value = 0;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _Avatar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.ringing != widget.ringing) didChangeDependencies();
+  }
+
+  @override
+  void dispose() {
+    _pulse.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    final outer = Sizes.callAvatarSize + Space.u24;
+    return AnimatedBuilder(
+      animation: _pulse,
+      builder: (context, child) {
+        final t = _pulse.value;
+        return SizedBox(
+          width: outer + Space.u24,
+          height: outer + Space.u24,
+          child: Stack(
+            alignment: Alignment.center,
+            children: <Widget>[
+              // الحلقة اللي بتتمدّد أثناء الرنين: بتكبر وتخفت.
+              if (widget.ringing)
+                Transform.scale(
+                  scale: 1 + t * 0.12,
+                  child: _Ring(
+                    size: outer,
+                    // شفافية متحركة (1−t) من الحركة نفسها، مش قيمة تصميم.
+                    color: callRingColor.withValues(alpha: 1 - t), // design-lint: ok (شفافية متحركة من قيمة الحركة)
+                  ),
+                ),
+              _Ring(size: outer, color: c.onMediaBorder),
+              // نفس التوكن في الرنين والجارية: عنصر واحد بلون واحد.
+              _Ring(size: outer - Space.u8, color: callRingColor),
+              child!,
+            ],
+          ),
+        );
+      },
+      child: UserAvatar(
+        uid: widget.state.peerId,
+        name: widget.name,
+        path: widget.state.peerAvatar,
+        radius: Sizes.callAvatarSize / 2,
+        borderColor: c.onMediaBorder,
+      ),
+    );
+  }
+}
+
+/// حلقة رفيعة حوالين أفاتار المكالمة.
+class _Ring extends StatelessWidget {
+  const _Ring({required this.size, required this.color});
+
+  final double size;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        border: Border.all(color: color),
+      ),
+    );
+  }
+}
+
+/// شريط تنبيه (إذن المايك / شبكة مقفولة) فوق أزرار المكالمة.
+class _WarningBar extends StatelessWidget {
+  const _WarningBar({
+    required this.message,
+    this.actionLabel,
+    this.onAction,
+  });
+
+  final String message;
+  final String? actionLabel;
+  final VoidCallback? onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: Space.u4),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.mic_none_rounded, size: Sizes.iconMd, color: c.warning),
+          const SizedBox(width: Space.u8),
+          Expanded(
+            child: Text(
+              message,
+              style: context.typography.meta.copyWith(color: c.warning),
+            ),
+          ),
+          if (actionLabel != null && onAction != null)
+            TextButton(
+              onPressed: onAction,
+              child: Text(
+                actionLabel!,
+                style: context.typography.button.copyWith(color: c.warning),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// أزرار شاشة النهاية: إعادة محاولة / رسالة صوتية / إعدادات / إغلاق.
+class _EndedActions extends StatelessWidget {
+  const _EndedActions({
+    required this.state,
+    this.onRetry,
+    this.onFallback,
+    this.onOpenSettings,
+    this.onClose,
+    required this.onHangUp,
+  });
+
+  final CallUiState state;
+  final VoidCallback? onRetry;
+  final VoidCallback? onFallback;
+  final VoidCallback? onOpenSettings;
+  final VoidCallback? onClose;
+  final VoidCallback onHangUp;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return Wrap(
+      alignment: WrapAlignment.center,
+      spacing: Space.u10,
+      runSpacing: Space.u8,
+      children: <Widget>[
+        if (state.offersAction && onRetry != null)
+          FilledButton.icon(
+            onPressed: onRetry,
+            icon: const Icon(Icons.refresh_rounded),
+            label: const Text('جرّب تاني'),
+            style: FilledButton.styleFrom(
+              backgroundColor: c.primary,
+              foregroundColor: c.onPrimary,
+            ),
+          ),
+        if (state.canFallback && onOpenSettings != null)
+          TextButton(
+            onPressed: onOpenSettings,
+            child: Text(
+              'افتح الإعدادات',
+              style: context.typography.button.copyWith(color: c.onMedia),
+            ),
+          ),
+        if (state.canFallback)
+          OutlinedButton.icon(
+            onPressed: onFallback ?? onHangUp,
+            icon: const Icon(Icons.mic_none_rounded),
+            label: const Text('ابعت رسالة صوتية بدلًا من كده'),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: c.onMedia,
+              side: BorderSide(color: c.onMediaBorder),
+            ),
+          ),
+        if (onClose != null)
+          TextButton(
+            onPressed: onClose,
+            child: Text(
+              'إغلاق',
+              style: context.typography.button.copyWith(color: c.onMediaDim),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _Buttons extends StatelessWidget {
+  const _Buttons({
+    required this.state,
+    required this.showSpeaker,
+    required this.onAccept,
+    required this.onDecline,
+    required this.onHangUp,
+    required this.onMute,
+    required this.onSpeaker,
+  });
+
+  final CallUiState state;
+
+  /// على الويب مفيش تحكم موثوق في السماعة، فالزرار بيتشال.
+  final bool showSpeaker;
+  final VoidCallback onAccept;
+  final VoidCallback onDecline;
+  final VoidCallback onHangUp;
+  final VoidCallback onMute;
+  final VoidCallback onSpeaker;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    switch (state.phase) {
+      case CallPhase.incoming:
+        // RTL: «قبول» عند start (اليمين) و«رفض» عند end.
+        return Row(
+          children: <Widget>[
+            Expanded(
+              child: _CircleButton(
+                icon: Icons.call_rounded,
+                label: 'قبول',
+                color: c.success,
+                foreground: c.onSuccess,
+                solid: true,
+                onTap: onAccept,
+              ),
+            ),
+            Expanded(
+              child: _CircleButton(
+                icon: Icons.call_end_rounded,
+                label: 'رفض',
+                color: c.danger,
+                foreground: c.onDanger,
+                solid: true,
+                onTap: onDecline,
+              ),
+            ),
+          ],
+        );
+      case CallPhase.outgoing:
+      case CallPhase.connecting:
+        return Row(
+          children: <Widget>[
+            Expanded(
+              child: _CircleButton(
+                icon: state.muted ? Icons.mic_off_rounded : Icons.mic_rounded,
+                label: state.muted ? 'إلغاء الكتم' : 'كتم',
+                active: state.muted,
+                onTap: onMute,
+              ),
+            ),
+            Expanded(
+              child: _CircleButton(
+                icon: Icons.call_end_rounded,
+                label: 'إلغاء',
+                color: c.danger,
+                foreground: c.onDanger,
+                solid: true,
+                onTap: onHangUp,
+              ),
+            ),
+          ],
+        );
+      case CallPhase.active:
+        return Row(
+          children: <Widget>[
+            Expanded(
+              child: _CircleButton(
+                icon: state.muted ? Icons.mic_off_rounded : Icons.mic_rounded,
+                label: state.muted ? 'إلغاء الكتم' : 'كتم',
+                active: state.muted,
+                onTap: onMute,
+              ),
+            ),
+            if (showSpeaker)
+              Expanded(
+                child: _CircleButton(
+                  icon: state.speakerOn
+                      ? Icons.volume_up_rounded
+                      : Icons.hearing_rounded,
+                  label: 'مكبر الصوت',
+                  active: state.speakerOn,
+                  onTap: onSpeaker,
+                ),
+              ),
+            Expanded(
+              child: _CircleButton(
+                icon: Icons.call_end_rounded,
+                label: 'إنهاء',
+                color: c.danger,
+                foreground: c.onDanger,
+                solid: true,
+                onTap: onHangUp,
+              ),
+            ),
+          ],
+        );
+      case CallPhase.ended:
+      case CallPhase.idle:
+        return const SizedBox.shrink();
+    }
+  }
+}
+
+/// دايرة زرار المكالمة.
+///
+/// غير مفعّل: دايرة بحد [AppColors.onMediaBorder] وأيقونة onMedia.
+/// مفعّل (كتم/مكبر): بتقلب لـonMedia وأيقونة mediaCanvas عشان الحالة تبان
+/// بلمحة. أزرار الرد/الرفض/الإنهاء [solid] بلون danger/success وظل floating.
+class _CircleButton extends StatelessWidget {
+  const _CircleButton({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.color,
+    this.foreground,
+    this.active = false,
+    this.solid = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  /// لون دايرة [solid] (danger/success).
+  final Color? color;
+
+  /// لون الأيقونة فوق [color].
+  final Color? foreground;
+  final bool active;
+  final bool solid;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    final Color fill;
+    final Color fg;
+    if (active) {
+      fill = c.onMedia;
+      fg = c.callCanvas;
+    } else if (solid) {
+      fill = color ?? c.danger;
+      fg = foreground ?? c.onDanger;
+    } else {
+      fill = Colors.transparent;
+      fg = c.onMedia;
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        // ضغطة أزرار المكالمة أعمق من الأزرار العادية: 0.92 (صف ٣٥).
+        Pressable(
+          scale: 0.92,
+          child: Semantics(
+          button: true,
+          label: label,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              boxShadow: solid ? context.shadows.floating : null,
+            ),
+            child: Material(
+              color: fill,
+              shape: CircleBorder(
+                side: BorderSide(
+                  color: solid || active ? Colors.transparent : c.onMediaBorder,
+                ),
+              ),
+              child: InkWell(
+                customBorder: const CircleBorder(),
+                onTap: onTap,
+                child: SizedBox(
+                  width: Space.u64,
+                  height: Space.u64,
+                  child: Icon(icon, color: fg, size: Sizes.iconXl),
+                ),
+              ),
+            ),
+          ),
+        ),
+        ),
+        const SizedBox(height: Space.u8),
+        // النص تحت الدايرة للعين بس: الاسم الوظيفي على الزرار نفسه.
+        ExcludeSemantics(
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: context.typography.meta.copyWith(color: c.onMediaDim),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// مؤشر جودة المكالمة: نقطة لونها بيقول الحال، والنص جنبها.
+class _QualityPill extends StatelessWidget {
+  const _QualityPill({required this.quality});
+
+  final CallQuality quality;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    final (color, label) = switch (quality) {
+      CallQuality.good => (c.success, 'جودة كويسة'),
+      CallQuality.fair => (c.warning, 'جودة متوسطة'),
+      CallQuality.poor => (c.danger, 'جودة ضعيفة'),
+      CallQuality.unknown => (c.textSecondary, ''),
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(
+        horizontal: Space.u12,
+        vertical: Space.u6,
+      ),
+      decoration: BoxDecoration(
+        color: c.mediaScrimSoft,
+        borderRadius: BorderRadius.circular(Radii.r24),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(
+            Icons.signal_cellular_alt_rounded,
+            size: Sizes.iconSm,
+            color: c.onMediaDim,
+          ),
+          const SizedBox(width: Space.u6),
+          Container(
+            width: Space.u8,
+            height: Space.u8,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: Space.u6),
+          Text(
+            label,
+            style: context.typography.meta.copyWith(color: c.onMedia),
+          ),
+        ],
+      ),
+    );
+  }
+}

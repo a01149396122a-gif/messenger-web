@@ -1,0 +1,270 @@
+import 'dart:async';
+import 'dart:math';
+
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+
+import '../firebase_options.dart';
+import '../features/calls/call_kit_service.dart';
+import '../features/calls/call_service.dart';
+import 'chat_repository.dart';
+import 'notification_service.dart';
+import 'notified_log.dart';
+import 'push_diagnostics.dart';
+import 'push_payload.dart';
+
+/// تسجيل توكن الإشعارات.
+///
+/// الإرسال نفسه مش هنا: الداتابيز هي اللي بتنادي Edge Function لما رسالة
+/// تتخزن. هنا بنسجّل توكن الجهاز بس في جدول device_tokens.
+///
+/// أي فشل هنا بيتبلع بهدوء — الإشعارات تحسين، مش شرط لتشغيل الشات.
+class PushService {
+  PushService._();
+
+  static final PushService instance = PushService._();
+
+  bool _started = false;
+
+  /// مستمعات لازم تتلغي مع unregister، وإلا كل دخول بيضيف مستمع جديد.
+  final List<StreamSubscription<dynamic>> _subs = <StreamSubscription<dynamic>>[];
+
+  /// آخر مستخدم اتسجل — عشان إعادة المحاولة عند الرجوع للمقدمة.
+  String? _userId;
+  ChatRepository? _repository;
+  String? _token;
+
+  /// المحادثات اللي المستخدم داس على إشعارها — الشاشة بتفتحها.
+  final StreamController<String> _opens = StreamController<String>.broadcast();
+  Stream<String> get chatOpens => _opens.stream;
+
+  /// محادثة اتفتحت من إشعار قبل ما الشاشة تكون مستمعة (cold start).
+  /// الـ stream بيفقد الحدث لو مفيش مستمع، فبنحتفظ بيها هنا لحد ما
+  /// القايمة تفتح وتسأل عليها.
+  String? _pendingChatId;
+
+  /// بتاخد المحادثة المستنية (مرة واحدة) وتفضّيها.
+  String? takePendingChat() {
+    final pending = _pendingChatId;
+    _pendingChatId = null;
+    return pending;
+  }
+
+  /// فتح محادثة من إشعار محلي (flutter_local_notifications) أو من FCM —
+  /// نفس المسار، عشان الدوس على أي إشعار يودّي لنفس المكان.
+  void openChat(String chatId) {
+    if (chatId.isEmpty) return;
+    _pendingChatId = chatId;
+    if (!_opens.isClosed) _opens.add(chatId);
+  }
+
+  void _handleOpen(RemoteMessage message) {
+    unawaited(_openFrom(message));
+  }
+
+  Future<void> _openFrom(RemoteMessage message) async {
+    final payload = PushPayload.fromData(message.data);
+    final id = await resolveConversationId(
+      conversationId: payload.conversationId,
+      messageId: payload.messageId,
+      lookupByMessage: _chatIdForMessage,
+    );
+    if (id == null || id.isEmpty || _opens.isClosed) return;
+    // الدوس على الإشعار معناه إن المستخدم شاف الرسالة دي — بنحجز
+    // المفاتيح عشان ما يظهرش إشعار تاني ليها من المسار التاني.
+    final keys = payload.dedupeKeys;
+    if (keys.isNotEmpty) {
+      unawaited(NotifiedLog.instance.claimAny(keys));
+    }
+    openChat(id);
+  }
+
+  /// احتياطي لما الإشعار ييجي بـ message_id من غير conversation_id.
+  /// RLS هي اللي بتقرر: لو المستخدم مش عضو، النتيجة فاضية ومفيش فتح.
+  Future<String?> _chatIdForMessage(String messageId) async {
+    try {
+      final row = await Supabase.instance.client
+          .from('messages')
+          .select('chat_id')
+          .eq('id', messageId)
+          .maybeSingle();
+      final chatId = row?['chat_id'];
+      return chatId is String ? chatId : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// إشعار وصل والتطبيق شغال. النظام مش بيعرضه بنفسه في الحالة دي،
+  /// فبنمرّره لخدمة الإشعارات وهي اللي تقرر تعرض ولا لأ (بعد claim
+  /// مشترك مع مسار الريل تايم، عشان ما نعملش إشعارين لرسالة واحدة).
+  void _handleForeground(RemoteMessage message) {
+    // مكالمة واردة والتطبيق في المقدمة: بنعرضها جوه التطبيق (الريلتايم
+    // ممكن يكون واقع، والإشعار بيسدّ المكان).
+    if (message.data['type'] == 'incoming_call') {
+      unawaited(CallService.instance.showIncomingById(
+        '${message.data['call_id'] ?? ''}',
+      ));
+      return;
+    }
+    final payload = PushPayload.fromData(message.data);
+    unawaited(PushDiagnostics.instance.record(message.data));
+    final chatId = payload.conversationId;
+    if (chatId == null || chatId.isEmpty) return;
+    // أي إشعار مش رسالة جديدة (تعديل/حذف) ميعملش تنبيه في المقدمة.
+    if (!payload.isNewMessage) return;
+    unawaited(NotificationService.instance.onPushWhileAlive(
+      chatId: chatId,
+      messageId: payload.messageId,
+      seq: payload.seq,
+      senderName: '${message.data['sender_name'] ?? ''}',
+      body: '${message.data['body'] ?? ''}',
+      // السيرفر بيعلّم الرسالة silent لما المحادثة تعدّي سقفها في الدقيقة
+      silent: '${message.data['silent'] ?? ''}' == '1',
+      // اسم الجروب في الحمولة: من غيره إشعار الجروب بيبقى اسم المرسل بس.
+      chatTitle: '${message.data['chat_title'] ?? ''}',
+      isGroup: '${message.data['is_group'] ?? ''}' == '1',
+    ));
+  }
+
+  Future<void> start(String userId, ChatRepository repository) async {
+    if (_started) return;
+    if (!FirebaseConfig.isConfigured) return;
+
+    try {
+      if (Firebase.apps.isEmpty) {
+        await Firebase.initializeApp(options: FirebaseConfig.options);
+      }
+
+      final messaging = FirebaseMessaging.instance;
+
+      // إذن الإشعارات مش بيطلب من هنا خلاص: PermissionService هو المالك
+      // الوحيد للأذونات، وهو اللي بيشرح للمستخدم الأول ويطلب في لحظته.
+      // طلب التوكن مش محتاج إذن، فالتسجيل بيكمل عادي.
+
+      _userId = userId;
+      _repository = repository;
+      final token = await messaging.getToken();
+      var saved = false;
+      if (token != null && token.isNotEmpty) {
+        _token = token;
+        saved = await _save(userId, token, repository);
+      }
+
+      // التوكن بيتغير لوحده أحيانًا — لازم نحدّثه
+      _subs.add(messaging.onTokenRefresh.listen((fresh) {
+        _token = fresh;
+        unawaited(_save(userId, fresh, repository));
+      }));
+
+      // الدوس على الإشعار والتطبيق في الخلفية
+      _subs.add(FirebaseMessaging.onMessageOpenedApp.listen(_handleOpen));
+
+      // إشعار وصل والتطبيق في المقدمة: النظام بيسكت، فإحنا بنعرض
+      // (أو بنسكت لو الريل تايم سبق وعرض).
+      _subs.add(FirebaseMessaging.onMessage.listen(_handleForeground));
+
+      // والتطبيق مقفول خالص: الرسالة بتوصل هنا مرة واحدة عند الفتح
+      final initial = await messaging.getInitialMessage();
+      if (initial != null) _handleOpen(initial);
+
+      // لو التوكن ما اتسجلش، مش بنعتبر الخدمة شغالة: المحاولة الجاية
+      // (رجوع للمقدمة أو refresh) بتعيد التسجيل بدل ما تسكت.
+      _started = saved || token == null || token.isEmpty;
+    } catch (_) {
+      // مفيش بيانات Firebase أو حصل خطأ — نكمّل عادي
+    }
+  }
+
+  /// وقت تسجيل الخروج: بنشيل التوكن من الداتابيز عشان الجهاز ما يفضلش
+  /// بيستقبل إشعارات حساب خرج منه.
+  /// بيتنادى لما التطبيق يرجع للمقدمة: لو التسجيل فشل قبل كده بنعيده.
+  Future<void> retryIfNeeded() async {
+    if (_started) return;
+    final uid = _userId;
+    final repo = _repository;
+    if (uid == null || repo == null) return;
+    await start(uid, repo);
+  }
+
+  Future<void> unregister(ChatRepository repository) async {
+    final token = _token;
+    if (token == null || token.isEmpty) return;
+    try {
+      await repository.unregisterDeviceToken(token: token);
+    } catch (_) {
+      // لو فشل (نت مثلًا) التوكن هيتشال في أول تسجيل دخول تاني
+    }
+    _token = null;
+    _started = false;
+    _userId = null;
+    _repository = null;
+    for (final sub in _subs) {
+      unawaited(sub.cancel());
+    }
+    _subs.clear();
+  }
+
+  /// معرّف التنصيب: ثابت على الجهاز ده طول عمر التطبيق، وبيتولد مرة واحدة.
+  /// منه السيرفر بيعرف إن التوكن الجديد بتاع نفس الجهاز، فيشيل القديم
+  /// بدل ما يبعت لنفس التليفون مرتين.
+  static const String _deviceIdKey = 'device_install_id_v1';
+
+  Future<String?> _deviceId() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      var id = prefs.getString(_deviceIdKey);
+      if (id == null || id.length < 16) {
+        final rnd = Random.secure();
+        id = List<int>.generate(16, (_) => rnd.nextInt(256))
+            .map((b) => b.toRadixString(16).padLeft(2, '0'))
+            .join();
+        await prefs.setString(_deviceIdKey, id);
+      }
+      return id;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> _save(String userId, String token, ChatRepository repository) async {
+    try {
+      // true = النسخة دي بتفهم الحمولة data-only وبترسم الإشعار بنفسها
+      await repository.saveDeviceToken(
+        userId: userId,
+        token: token,
+        supportsInlineReply: true,
+        deviceId: await _deviceId(),
+      );
+      return true;
+    } catch (_) {
+      // لو الجدول أو RLS رفضوا، مش مشكلة حرجة — بس بنرجع false
+      // عشان الخدمة تعيد المحاولة بدل ما تفترض إنها نجحت.
+      return false;
+    }
+  }
+}
+
+
+/// معالج الإشعارات والتطبيق في الخلفية — لازم يبقى دالة على المستوى
+/// الأعلى ومتسجل في main قبل runApp، وإلا أندرويد مش هيقدر ينادي عليه.
+@pragma('vm:entry-point')
+Future<void> firebaseBackgroundHandler(RemoteMessage message) async {
+  // مكالمة واردة والتطبيق مقفول أو في الخلفية: النظام مش بيعرض حاجة لوحده،
+  // فبنعرضها إحنا من خلال واجهة المكالمة (شاشة القفل).
+  if (message.data['type'] == 'incoming_call') {
+    await CallKitService.instance.showIncoming(
+      callId: '${message.data['call_id'] ?? ''}',
+      chatId: '${message.data['chat_id'] ?? ''}',
+      callerId: '${message.data['caller_id'] ?? ''}',
+      callerName: '${message.data['caller_name'] ?? ''}',
+    );
+    return;
+  }
+  // باقي الإشعارات: الحمولة data-only، فالنظام مش بيعرض حاجة لوحده —
+  // بنرسم الإشعار هنا من النص اللي في الحمولة نفسها، من غير أي طلب شبكة.
+  unawaited(PushDiagnostics.instance.record(message.data));
+  await NotificationService.instance.showFromPush(message.data);
+}

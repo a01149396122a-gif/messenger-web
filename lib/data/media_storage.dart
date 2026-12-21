@@ -1,0 +1,519 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:supabase_flutter/supabase_flutter.dart';
+
+import 'media_service.dart';
+import 'media_stalled.dart';
+import 'put_bytes_stub.dart' if (dart.library.html) 'put_bytes_web.dart';
+import 'video_media.dart';
+
+/// عميل HTTP واحد للتنزيلات والرفع: مصافحة TLS جديدة لكل ملف كانت بتضيف
+/// مئات المللي ثانية على الموبايل، والعميل المشترك بيعيد استخدام الاتصال.
+final HttpClient _sharedHttp = HttpClient();
+
+
+/// لينك قراءة مؤقت لمرفق.
+///
+/// [provider] و [expiresAt] مش زينة: المزوّد ممكن يتغير (Supabase ← B2)
+/// واللينك بيموت. أي كود بيستخدم اللينك لازم يعرف الاتنين.
+class MediaUrl {
+  const MediaUrl({
+    required this.url,
+    required this.provider,
+    required this.expiresAt,
+  });
+
+  final String url;
+  final String provider;
+  final DateTime expiresAt;
+
+  bool get expired => DateTime.now().isAfter(expiresAt);
+}
+
+/// مساحة التخزين خلصت (B2 بيرجّع 403 ومعه `storage_cap_exceeded`).
+///
+/// فشل دائم: إعادة المحاولة بنفس الملف هتفشل بنفس الشكل، والفرق عن خطأ
+/// الشبكة إن المستخدم لازم يعرف السبب الحقيقي بدل «مفيش نت».
+class MediaStorageFull implements Exception {
+  const MediaStorageFull();
+
+  /// الرسالة اللي بتوصل للمستخدم.
+  static const String message =
+      'مساحة التخزين خلصت — الملف مش هينفع يترفع دلوقتي';
+}
+
+/// رفض من دالة الرفع برسالة جاهزة للمستخدم (حجم ناقص، نوع مش مسموح،
+/// ملف أكبر من الحد). فشل دائم: إعادة المحاولة بنفس الملف هتفشل بنفس
+/// السبب، فالمستخدم لازم يشوف السبب الحقيقي.
+class MediaUploadRejected implements Exception {
+  const MediaUploadRejected(this.message);
+
+  final String message;
+
+  @override
+  String toString() => 'MediaUploadRejected: $message';
+}
+
+/// تخزين المرفقات.
+///
+/// القاعدة اللي كل حاجة مبنية عليها: **هوية المرفق هي المسار**
+/// (`chat/<chat_id>/<user_id>/<file>`)، مش اللينك. اللينك بيتجاب وقت
+/// الحاجة وبيموت بعد 15 دقيقة، فمينفعش يتخزن في كاش ولا في صف رسالة.
+///
+/// المزوّد الحالي Supabase. لما B2 يتفعّل، التنفيذ بيتغيّر من غير ما
+/// تلمس أي شاشة، لأن كل الشاشات بتتكلم مع الواجهة دي أو مع المسار.
+abstract class MediaStorage {
+  /// بيرفع ويرجّع المسار (مش اللينك).
+  ///
+  /// [onProgress] بياخد نسبة من 0 لـ1 كل ما جزء من الملف يتمشّى — الشاشة
+  /// بتعرضها كنسبة مئوية بدل سبينر مالوش آخر.
+  Future<String> upload({
+    required String chatId,
+    required String uid,
+    required PickedMedia media,
+    void Function(double progress)? onProgress,
+  });
+
+  /// لينك قراءة صالح 15 دقيقة، أو null لو مش قادر.
+  Future<MediaUrl?> readUrl(String path);
+
+  /// بايتات المرفق، أو null لو مش موجود / مش قادر.
+  ///
+  /// الكاش بيعتمد على ده بدل ما ينزّل بـ Supabase SDK مباشرة، وإلا كل
+  /// الميديا بتبقى محتاجة الباكت القديم.
+  Future<List<int>?> download(String path);
+
+  /// حذف المرفق. عند B2 ده نداء للسيرفر، مش حذف من العميل.
+  Future<void> delete(String path);
+}
+
+/// التنفيذ الحالي: باكت Supabase.
+class SupabaseMediaStorage implements MediaStorage {
+  SupabaseMediaStorage({SupabaseClient? client, this.bucket = 'chat-media'})
+      : _client = client ?? Supabase.instance.client;
+
+  final SupabaseClient _client;
+  final String bucket;
+
+  /// اللينكات بتعيش 15 دقيقة زي ما هتعيش على B2 — نفس السلوك في
+  /// الاتنين معناه إن تجربة "اللينك مات" بتتصلح قبل التحويل مش بعده.
+  static const Duration readUrlLifetime = Duration(minutes: 15); // design-lint: ok (مؤقت أو مهلة، مش حركة)
+
+  @override
+  Future<String> upload({
+    required String chatId,
+    required String uid,
+    required PickedMedia media,
+    void Function(double progress)? onProgress,
+  }) async {
+    final safeName = media.name.replaceAll(RegExp(r'[^\w\.\-]+'), '_');
+    final path =
+        '$chatId/$uid/${DateTime.now().millisecondsSinceEpoch}_$safeName';
+    final storage = _client.storage.from(bucket);
+    final options = FileOptions(contentType: media.mime, upsert: false);
+    final bytes = media.bytes;
+    if (bytes != null) {
+      await storage.uploadBinary(path, bytes, fileOptions: options);
+    } else {
+      await storage.upload(path, media.file, fileOptions: options);
+    }
+    onProgress?.call(1);
+    return path;
+  }
+
+  @override
+  Future<List<int>?> download(String path) async {
+    try {
+      final bytes = await _client.storage.from(bucket).download(path);
+      return bytes;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<MediaUrl?> readUrl(String path) async {
+    try {
+      final signed = await _client.storage
+          .from(bucket)
+          .createSignedUrl(path, readUrlLifetime.inSeconds);
+      if (signed.isEmpty) return null;
+      return MediaUrl(
+        url: signed,
+        provider: 'supabase',
+        expiresAt: DateTime.now().add(readUrlLifetime),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> delete(String path) async {
+    await _client.storage.from(bucket).remove(<String>[path]);
+  }
+}
+
+/// تنفيذ B2: التطبيق بيطلب من السيرفر لينك PUT موقّع، وبعدين بيرفع
+/// البايتات عليه. الهوية لسه المسار، والسيرفر هو اللي بيقرر مين له حق
+/// الرفع (بيتحقق من الجلسة والعضوية ومقطع المستخدم في المسار).
+///
+/// لسه مش مفعّل: الدوال مش منشورة. الكود مكتوب عشان التحويل يبقى سطر
+/// واحد، وأي فشل بيرجع خطأ واضح بدل ما يبعت بايتات لمكان مش موجود.
+class B2MediaStorage implements MediaStorage {
+  B2MediaStorage({SupabaseClient? client})
+      : _client = client ?? Supabase.instance.client;
+
+  final SupabaseClient _client;
+
+  static const Duration readUrlLifetime = Duration(minutes: 15); // design-lint: ok (مؤقت أو مهلة، مش حركة)
+
+  /// نفس شكل المسار الحالي بالحرف — مفيش حاجة في العميل بتتغير.
+  static String pathFor({
+    required String chatId,
+    required String uid,
+    required String name,
+  }) {
+    final safe = name.replaceAll(RegExp(r'[^\w\.\-]+'), '_');
+    final stamp = DateTime.now().millisecondsSinceEpoch;
+    return 'chat/$chatId/$uid/${stamp}_$safe';
+  }
+
+  /// مدة السكوت اللي بعدها الرفع بيتلغى.
+  ///
+  /// على شبكة بتتنقل (واي فاي ← ٤G) السوكت بيفضل مفتوح والبايتات بتقف:
+  /// الطلب مش بيرجع خطأ ولا بيكمّل. من غير الحد ده الرفع بيعلّق للأبد،
+  /// والشريط بيقف عند نسبة، والطابور كله بيتقفل وراه.
+  static const Duration stallTimeout = Duration(seconds: 45); // design-lint: ok (مهلة شبكة، مش حركة)
+
+  /// مهلة الرد بعد ما البايتات تخلص (السيرفر يستقبل ويأكد).
+  static const Duration responseTimeout = Duration(seconds: 60); // design-lint: ok (مهلة شبكة، مش حركة)
+
+  /// مهلة نداءات الدوال (لينك الرفع والتحقق).
+  static const Duration functionTimeout = Duration(seconds: 30); // design-lint: ok (مهلة شبكة، مش حركة)
+
+  /// بيحوّل ستريم الملف لستريم بيفشل لو مفيش بايت مشي [timeout].
+  ///
+  /// `Stream.timeout` بيقيس الوقت بين حدث وحدث، وده بالظبط اللي محتاجينه:
+  /// رفع بطيء بس شغال مش مشكلة، رفع واقف هو المشكلة.
+  @visibleForTesting
+  static Stream<List<int>> withStallTimeout(
+    Stream<List<int>> source,
+    Duration timeout,
+  ) =>
+      source.timeout(
+        timeout,
+        onTimeout: (EventSink<List<int>> sink) =>
+            sink.addError(MediaStalled(timeout.inSeconds)),
+      );
+
+  @override
+  Future<String> upload({
+    required String chatId,
+    required String uid,
+    required PickedMedia media,
+    void Function(double progress)? onProgress,
+  }) async {
+    final path = pathFor(chatId: chatId, uid: uid, name: media.name);
+    final signed = await _uploadFunction(
+      'media-upload-url',
+      <String, dynamic>{
+        'path': path,
+        'content_type': media.mime,
+        'size': media.size,
+      },
+      size: media.size,
+    ).timeout(functionTimeout);
+    final data = signed.data;
+    if (signed.status != 200 || data is! Map || data['url'] is! String) {
+      throw StateError('media-upload-url returned an invalid response');
+    }
+    final url = Uri.parse(data['url'] as String);
+    final headers = <String, String>{
+      'Content-Type': media.mime,
+      if (data['headers'] is Map)
+        for (final entry in (data['headers'] as Map).entries)
+          entry.key.toString(): entry.value.toString(),
+    };
+
+    final bytes = media.bytes;
+    if (bytes != null) {
+      // المتصفح بيحدد Content-Length بنفسه. ممنوع نفرضه يدويًا.
+      headers.removeWhere((name, _) => name.toLowerCase() == 'content-length');
+      final response = await putBytesWithProgress(
+        url,
+        headers,
+        bytes,
+        onProgress,
+      );
+      if (!response.ok) {
+        _throwPutError(response.status, response.body, media.size);
+      }
+    } else {
+      // عميل مخصص للرفع ده: لما نلغيه (close(force: true)) السوكت
+      // بيتقفل فعلًا والبايتات بتبطل تتحوّل. العميل المشترك كان بيسيب
+      // الطلب معلّق على السوكت القديم.
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 20); // design-lint: ok (مهلة شبكة، مش حركة)
+      try {
+        final request = await client.putUrl(url);
+        headers.forEach(request.headers.set);
+        request.headers.contentLength = media.size;
+        await request.addStream(
+          _countingStream(
+            withStallTimeout(media.file.openRead(), stallTimeout),
+            media.size,
+            onProgress,
+          ),
+        );
+        final response = await request.close().timeout(responseTimeout);
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          if (response.statusCode == 413) {
+            await response.drain<void>();
+            throw MediaTooLarge(media.size);
+          }
+          String body = '';
+          try {
+            body = await response
+                .transform(const Utf8Decoder(allowMalformed: true))
+                .join();
+          } catch (_) {
+            // جسم مش مقروء: بنكمّل بالحالة بس.
+          }
+          _throwPutError(response.statusCode, body, media.size);
+        }
+        await response.drain<void>();
+      } finally {
+        // إغلاق قسري: أي طلب لسه معلّق على العميل ده بيتقفل ومش بيفضل
+        // شغّال في الخلفية بعد ما رجعنا خطأ للمستخدم.
+        client.close(force: true);
+      }
+    }
+    // خروج المسار من upload هو اللي بيسمح ببعت الرسالة. ما نرجعوش
+    // غير بعد ما السيرفر يتأكد من حجم الأوبجكت نفسه في B2.
+    final verified = await _uploadFunction(
+      'media-verify',
+      <String, dynamic>{'path': path},
+      size: media.size,
+    ).timeout(functionTimeout);
+    final result = verified.data;
+    if (verified.status != 200 || result is! Map || result['ok'] != true) {
+      throw StateError('media-verify did not confirm the upload');
+    }
+    onProgress?.call(1);
+    return path;
+  }
+
+  /// ستريم بيبلّغ بنسبة اللي اتكتب فعلًا في السوكت.
+  ///
+  /// `addStream` مش بيرجّع تقدّم، فالعدّ بيحصل هنا على كل chunk قبل ما
+  /// يتسلّم — الرقم بيعكس اللي اتبعت فعلًا مش تقدير زمني.
+  static Stream<List<int>> _countingStream(
+    Stream<List<int>> source,
+    int total,
+    void Function(double progress)? onProgress,
+  ) async* {
+    if (onProgress == null || total <= 0) {
+      yield* source;
+      return;
+    }
+    var sent = 0;
+    await for (final chunk in source) {
+      sent += chunk.length;
+      onProgress((sent / total).clamp(0.0, 1.0));
+      yield chunk;
+    }
+  }
+
+  Never _throwPutError(int status, String body, int size) {
+    if (status == 413) throw MediaTooLarge(size);
+    final lower = body.toLowerCase();
+    if (status == 403 &&
+        (lower.contains('storage_cap_exceeded') ||
+            lower.contains('storage cap') ||
+            lower.contains('cap exceeded'))) {
+      throw const MediaStorageFull();
+    }
+    throw StateError('B2 upload failed ($status)');
+  }
+
+  Future<FunctionResponse> _uploadFunction(
+    String function,
+    Map<String, dynamic> body, {
+    required int size,
+  }) async {
+    try {
+      return await _client.functions.invoke(function, body: body);
+    } on FunctionException catch (error) {
+      final details = error.details;
+      final code = details is Map ? details['error'] : null;
+      if (error.status == 413) {
+        final verifiedSize = details is Map ? details['size'] : null;
+        throw MediaTooLarge(verifiedSize is int ? verifiedSize : size);
+      }
+      if (error.status == 400 && code == 'missing_size') {
+        throw const MediaUploadRejected(
+          'مش قادر أرفع الملف: حجمه مش معروف. جرّب تختاره تاني.',
+        );
+      }
+      if (error.status == 415 && code == 'unsupported_type') {
+        throw const MediaUploadRejected(
+          'النوع ده مش مسموح في المحادثة. جرّب صورة أو ملف تاني.',
+        );
+      }
+      if (error.status == 403) {
+        if (code == 'invite_required') {
+          throw const MediaUploadRejected(
+              'فعّل حسابك بكود دعوة عشان تقدر تبعت ملفات.');
+        }
+        if (code == 'storage_cap_exceeded') throw const MediaStorageFull();
+        throw const MediaUploadRejected(
+            'مش مسموح لك ترفع ملفات في المحادثة دي.');
+      }
+      rethrow;
+    }
+  }
+
+  @override
+  Future<MediaUrl?> readUrl(String path) async {
+    final response = await _client.functions.invoke(
+      'media-read-url',
+      body: <String, dynamic>{'path': path},
+    );
+    final data = response.data;
+    if (response.status != 200 || data is! Map || data['url'] is! String) {
+      return null;
+    }
+    return MediaUrl(
+      url: data['url'] as String,
+      provider: 'b2',
+      expiresAt: DateTime.now().add(readUrlLifetime),
+    );
+  }
+
+  /// قراءة الملف من B2 كبايتات (الكاش هو اللي بيتصرف في التخزين على الجهاز).
+  @override
+  Future<List<int>?> download(String path) async {
+    final media = await readUrl(path);
+    if (media == null) return null;
+    final client = _sharedHttp;
+    try {
+      final request = await client.getUrl(Uri.parse(media.url));
+      final response = await request.close();
+      if (response.statusCode != 200) {
+        await response.drain<void>();
+        return null;
+      }
+      final bytes = await response.fold<List<int>>(
+        <int>[],
+        (acc, chunk) => acc..addAll(chunk),
+      );
+      return bytes;
+    } catch (_) {
+      return null;
+    } finally {
+    }
+  }
+
+  @override
+  Future<void> delete(String path) async {
+    final response = await _client.functions.invoke(
+      'media-delete',
+      body: <String, dynamic>{'path': path},
+    );
+    if (response.status != 200) {
+      throw StateError('media-delete failed (${response.status})');
+    }
+  }
+}
+
+/// المزوّد الشغال: الكتابة على B2، والقراءة من B2 وبعدين سوبابيز.
+///
+/// السبب في القراءة المزدوجة: كل الميديا اللي اترفعت قبل التحويل مسارها
+/// موجود في باكت سوبابيز بس. لو قريت من B2 لوحده، كل الصور القديمة
+/// بتختفي من الشات.
+class FallbackMediaStorage implements MediaStorage {
+  FallbackMediaStorage({MediaStorage? primary, MediaStorage? legacy})
+      : _primary = primary ?? B2MediaStorage(),
+        _legacy = legacy ?? SupabaseMediaStorage();
+
+  final MediaStorage _primary;
+  final MediaStorage _legacy;
+
+  // التطبيق القديم كان بيحفظ <chatId>/<uid>/<name> من غير بادئة.
+  // الدالة الجديدة بترفض الشكل ده قبل ما ترجع URL، فاقراه من الباكت القديم.
+  bool _isLegacyChatPath(String path) =>
+      !path.startsWith('status/') &&
+      !path.startsWith('avatar/') &&
+      path.split('/').length == 3;
+
+  @override
+  Future<String> upload({
+    required String chatId,
+    required String uid,
+    required PickedMedia media,
+    void Function(double progress)? onProgress,
+  }) =>
+      _primary.upload(
+        chatId: chatId,
+        uid: uid,
+        media: media,
+        onProgress: onProgress,
+      );
+
+  @override
+  Future<MediaUrl?> readUrl(String path) async {
+    // مسار مش مسار (اسم ملف لوحده مثلًا): مفيش داعي ننده السيرفر أصلًا،
+    // لأن الرد معروف — `400 bad_path`.
+    if (!VideoMedia.looksLikeStoragePath(path)) return null;
+    if (_isLegacyChatPath(path)) return _safe(() => _legacy.readUrl(path));
+    final primary = await _safe(() => _primary.readUrl(path));
+    if (primary != null) return primary;
+    // الدالة ممكن ترمي (شبكة، 4xx، CORS) — قبل كده الاستثناء كان بيوقف
+    // السطر اللي بعده، فالمسار القديم ماكانش بيتجرّب خالص.
+    return _safe(() => _legacy.readUrl(path));
+  }
+
+  Future<T?> _safe<T>(Future<T?> Function() call) async {
+    try {
+      return await call();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<List<int>?> download(String path) async {
+    if (!VideoMedia.looksLikeStoragePath(path)) return null;
+    if (_isLegacyChatPath(path)) return _safe(() => _legacy.download(path));
+    final primary = await _safe(() => _primary.download(path));
+    if (primary != null) return primary;
+    return _safe(() => _legacy.download(path));
+  }
+
+  @override
+  Future<void> delete(String path) async {
+    if (_isLegacyChatPath(path)) {
+      await _legacy.delete(path);
+      return;
+    }
+    try {
+      await _primary.delete(path);
+    } catch (_) {
+      // الملف ممكن يكون في سوبابيز (قديم) — بنكمّل
+    }
+    try {
+      await _legacy.delete(path);
+    } catch (_) {
+      // اتمسح خلاص أو مش موجود هناك
+    }
+  }
+}
+
+/// المزوّد الشغال دلوقتي.
+///
+/// الرجوع لسوبابيز = تغيير السطر ده لـ `SupabaseMediaStorage()` (سطر واحد).
+final MediaStorage activeMediaStorage = FallbackMediaStorage();
