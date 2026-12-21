@@ -192,6 +192,9 @@ class _ChatScreenState extends State<ChatScreen>
   /// أول لحظة في الشاشة: القايمة فاضية لحد ما الرسايل توصل، فبنعرض تحميل
   /// مش «مفيش رسايل لسه». من غيره المستخدم بيشوف رسالة فراغ كاذبة ٢-٥ ثواني.
   bool _settled = false;
+
+  /// تايمر أول لحظة الفراغ — بيتلغي في dispose عشان ما يفضلش معلّق.
+  Timer? _settleTimer;
   bool _hasMore = true;
 
   /// آخر revision محفوظ للمحادثة — بيتقرأ من الكاش وبيتبعت للمزامنة.
@@ -502,7 +505,7 @@ class _ChatScreenState extends State<ChatScreen>
     });
     unawaited(_flushOutbox());
     // بعد ٩٠٠ مللي: لو لسه فاضية، ساعتها بس «مفيش رسايل لسه» بتظهر.
-    Timer(const Duration(milliseconds: 900), () {
+    _settleTimer = Timer(const Duration(milliseconds: 900), () {
       if (mounted) setState(() => _settled = true);
     });
     // الشبكة: أول ما المتصفح يقول إن النت رجع، بنحاول نبعت فورًا بدل ما
@@ -639,6 +642,7 @@ class _ChatScreenState extends State<ChatScreen>
     // الجاية والطرف التاني بيشوف ✓ رمادي دقايق بعد ما الرسالة اتقرأت.
     unawaited(_flushRead());
     _draftTimer?.cancel();
+    _settleTimer?.cancel();
     unawaited(_flushCacheSave());
     // بنحفظ المسودة فورًا عند الخروج بدل ما نستنى المؤقت.
     final draft = _input.text;
@@ -2142,8 +2146,10 @@ class _ChatScreenState extends State<ChatScreen>
 
   List<ChatMessage> _visible() {
     final now = WallClock.now();
+    // المحذوفة بتفضل في القايمة: المستخدم لازم يشوف «رسالة محذوفة» في مكانها،
+    // مش الرسالة تختفي من غير أثر. اللي بيتشال هي المنتهية بس.
     final list = _bySeq.values
-        .where((m) => !m.isDeleted && !m.isExpiredAt(now))
+        .where((m) => !m.isExpiredAt(now))
         .toList()
       ..sort((a, b) => a.seq.compareTo(b.seq));
     return list;
@@ -4793,7 +4799,8 @@ class _ChatScreenState extends State<ChatScreen>
 
   Widget _messageText(ChatMessage message, {required bool mine}) {
     final c = AppChatColors.of(context);
-    final text = message.content;
+    // الرسالة المحذوفة بتتعرض بنص ثابت بدل المحتوى، وبنفس مكانها في القايمة.
+    final text = message.isDeleted ? 'رسالة محذوفة' : message.content;
     // مقاسات نص الرسالة محليًا لحد ما التوكنز تتحدّث من صاحبها:
     // Naskh 16 / 1.5، وtracking صفر (أي tracking بيقطع الوصل العربي).
     final style = TextStyle(
@@ -4935,10 +4942,12 @@ class _ChatScreenState extends State<ChatScreen>
     final hasReactions = _reactions[message.id]?.counts.isNotEmpty ?? false;
     final highlighted = _highlightedMessageId == message.id;
     // من غير ذيل: كل الحواف بنفس الاستدارة (زي تيليجرام).
-    final isMedia = message.isImage ||
-        message.isFile ||
-        message.isVoice ||
-        message.isSticker;
+    // المحذوفة بتتعرض كنص بس: مفيش ميديا ولا ملصق لمحتوى اتشال.
+    final isMedia = !message.isDeleted &&
+        (message.isImage ||
+            message.isFile ||
+            message.isVoice ||
+            message.isSticker);
 
     // سحب على الرسالة = رد عليها، زي واتساب: الفقاعة بتتحرك مع الصباع
     // وأيقونة الرد بتكبر، واللمسي الخفيف عند الحد (SwipeToReply).
@@ -6669,7 +6678,9 @@ class _ChatScreenState extends State<ChatScreen>
                                   color: context.colors.textDisabled,
                                 ),
                               )
-                            : const CircularProgressIndicator(),
+                            // مفيش سبينر: أنيميشن مالوش نهاية بيمنع pumpAndSettle
+                            // في التستات، والشاشة أصلًا بتفضى لجزء من الثانية.
+                            : const SizedBox.shrink(),
                       ),
                     ],
                   )
