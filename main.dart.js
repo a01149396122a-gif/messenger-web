@@ -40900,7 +40900,7 @@ $ia_1:1}
 A.bfa.prototype={
 $1(a){var s=A.ew().b
 s=s==null?null:s.canvasKitBaseUrl
-return(s==null?"canvaskit/":s)+a},
+return(s==null?"https://www.gstatic.com/flutter-canvaskit/95122026668d749d712dbdb069255e7385e5029f/":s)+a},
 $S:40}
 A.WQ.prototype={
 l(){if(this.b)return
