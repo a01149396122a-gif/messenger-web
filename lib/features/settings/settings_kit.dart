@@ -174,10 +174,17 @@ class SettingsKitTile extends StatelessWidget {
                 ),
               ),
             if (onTap != null && showChevron)
-              Icon(
-                Icons.chevron_left_rounded,
-                size: Sizes.iconMd,
-                color: c.textDisabled,
+              // سهم «قدام» في صف بيتفتح: chevron_right بيتقلب مع الاتجاه،
+              // فبيشاور شمال في واجهة عربية زي باقي صفوف الإعدادات.
+              // Icon مفيهاش matchTextDirection في 3.50، فبنقلب الأيقونة
+              // صريحة في RTL.
+              Transform.flip(
+                flipX: Directionality.of(context) == TextDirection.rtl,
+                child: Icon(
+                  Icons.chevron_right_rounded,
+                  size: Sizes.iconMd,
+                  color: c.textDisabled,
+                ),
               ),
           ],
         ),

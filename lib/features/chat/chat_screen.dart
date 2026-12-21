@@ -512,10 +512,7 @@ class _ChatScreenState extends State<ChatScreen>
     // الشبكة: أول ما المتصفح يقول إن النت رجع، بنحاول نبعت فورًا بدل ما
     // نستنى المستخدم يقفل الشات ويفتحه تاني.
     NetworkStatus.instance.start();
-    _composerFocus.addListener(() {
-      if (!mounted || _composerFocused == _composerFocus.hasFocus) return;
-      setState(() => _composerFocused = _composerFocus.hasFocus);
-    });
+    _composerFocus.addListener(_onComposerFocusChanged);
     _online = NetworkStatus.instance.isOnline;
     _networkSub = NetworkStatus.instance.changes.listen((online) {
       if (!mounted) return;
@@ -640,6 +637,12 @@ class _ChatScreenState extends State<ChatScreen>
     NotificationService.instance.setActiveChat(null);
   }
 
+  /// حد حقل الكتابة بيتحوّل ذهبي لما الحقل ياخد التركيز.
+  void _onComposerFocusChanged() {
+    if (!mounted || _composerFocused == _composerFocus.hasFocus) return;
+    setState(() => _composerFocused = _composerFocus.hasFocus);
+  }
+
   @override
   void dispose() {
     PerfLog.channels('chat_closed');
@@ -648,6 +651,10 @@ class _ChatScreenState extends State<ChatScreen>
     unawaited(_flushRead());
     _draftTimer?.cancel();
     _settleTimer?.cancel();
+    // كل addListener ليه removeListener: الشاشة بتتقفل والقناة بتفضل
+    // عايشة في بعض الحالات، فالمستمع ما يفضلش معلّق على State ميت.
+    _scroll.removeListener(_onScroll);
+    _composerFocus.removeListener(_onComposerFocusChanged);
     _composerFocus.dispose();
     unawaited(_flushCacheSave());
     // بنحفظ المسودة فورًا عند الخروج بدل ما نستنى المؤقت.
@@ -1297,7 +1304,8 @@ class _ChatScreenState extends State<ChatScreen>
           alignment: 0.35,
         );
         setState(() => _highlightedMessageId = messageId);
-        Future<void>.delayed(context.timing.highlightHold, () {
+        // مهل العرض بقت في AppTiming ومش متأثرة بمفتاح الحركة.
+        Future<void>.delayed(AppTiming.base.highlightHold, () {
           if (mounted && _highlightedMessageId == messageId) {
             setState(() => _highlightedMessageId = null);
           }
@@ -1922,7 +1930,13 @@ class _ChatScreenState extends State<ChatScreen>
             horizontal: context.spacing.md,
             vertical: Space.u6,
           ),
-          constraints: const BoxConstraints(minHeight: _pinnedBarMinHeight),
+          // سقف ارتفاع صريح: الشريط بيتبني جوه Column بارتفاع غير محدود،
+          // وأي ولد بياخد ارتفاع غير محدود بياكل مساحة القايمة والكومبوزر
+          // كلها (ده اللي كان بيحصل: الشريط ظاهر والباقي كله مختفي).
+          constraints: const BoxConstraints(
+            minHeight: _pinnedBarMinHeight,
+            maxHeight: _pinnedBarMinHeight * 2,
+          ),
           decoration: BoxDecoration(
             color: context.colors.accentGoldSubtle,
             border: Border.all(
@@ -1932,11 +1946,10 @@ class _ChatScreenState extends State<ChatScreen>
             borderRadius: BorderRadius.circular(Radii.r12),
             boxShadow: context.shadows.card,
           ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Expanded(
-                child: Padding(
+          // Row مسطّح من غير stretch: الشريط جوه Column بارتفاع غير محدود،
+          // وstretch كان بيبعت ارتفاع لانهائي للولاد فيكسر الشجرة كلها أول
+          // ما يظهر شريط مثبتة.
+          child: Padding(
                   padding: EdgeInsets.symmetric(
                     horizontal: context.spacing.lg,
                     vertical: context.spacing.sm,
@@ -1975,9 +1988,6 @@ class _ChatScreenState extends State<ChatScreen>
               ),
                   ],
                 ),
-                  ),
-                ),
-            ],
           ),
         ),
       ),
@@ -2367,6 +2377,10 @@ class _ChatScreenState extends State<ChatScreen>
           );
           if (!mounted) return;
           setState(() => _outboxCount = _outboxCount + 1);
+          // مؤقت المحاولة لازم يتأرّم هنا كمان: الرسالة المؤجلة مش فشل،
+          // فمن غير السطر ده كانت تقعد «بتتبعت» لحد ما يحصل أي حاجة تانية
+          // (شبكة ترجع، إعادة فتح) والمستخدم واقف مستني.
+          _syncOutboxRetryTimer();
           _toast(rateLimit.message);
           return;
         }
@@ -2455,6 +2469,16 @@ class _ChatScreenState extends State<ChatScreen>
       // للمستخدم إنها محفوظة وهي مش.
       if (!queued) return;
       await Outbox.instance.fail(clientId, rejections: Outbox.maxRejections);
+      // العدّادات من الطابور نفسه: من غير كده شريط «رسايل فشلت» كان
+      // بيستنى أول flush تاني عشان يظهر.
+      if (!mounted) return;
+      final pending = await Outbox.instance.forChat(widget.chat.id);
+      if (!mounted) return;
+      setState(() {
+        _outboxCount = pending.where((e) => !e.failed).length;
+        _outboxFailed = pending.where((e) => e.failed).length;
+      });
+      _syncOutboxRetryTimer();
     } catch (_) {
       // الطابور مش متاح: أسوأ حالة إن الفقاعة تعيش لحد ما الشات يتقفل.
     }
@@ -2599,7 +2623,7 @@ class _ChatScreenState extends State<ChatScreen>
       final rateLimit = SendRateLimit.from(e);
       if (rateLimit != null) {
         // بترجع للطابور بتأجيل، مش "فشلت".
-        await Outbox.instance.enqueue(OutboxItem(
+        final queued = await Outbox.instance.enqueue(OutboxItem(
           clientMsgId: clientId,
           chatId: widget.chat.id,
           text: message.content,
@@ -2609,6 +2633,13 @@ class _ChatScreenState extends State<ChatScreen>
           metadata: message.metadata,
         ));
         if (!mounted) return;
+        if (!queued) {
+          // الطابور مليان: الرسالة اتشالت منه فوق قبل المحاولة، فلو سيبناها
+          // كده بتضيع من غير أي إشارة. بنرجّعها «فشلت» بزر إعادة محاولة.
+          setState(() => _markOutgoing(clientId, MessageStatus.failed));
+          _toast('الطابور مليان — الرسالة ما اتبعتتش، جرّب تاني');
+          return;
+        }
         await Outbox.instance.postpone(
           clientId,
           attempts: 0,
@@ -3263,7 +3294,8 @@ class _ChatScreenState extends State<ChatScreen>
     if (text == null) return null;
     final c = AppChatColors.of(context);
     return Padding(
-      padding: const EdgeInsets.only(top: Space.u2),
+      // مسافة 8 تحت الصورة: 2 كانت بتلزق السطر في الصورة وفوق الوقت.
+      padding: const EdgeInsets.only(top: Space.u8),
       child: Text(
         text,
         style: TextStyle(
@@ -5172,7 +5204,8 @@ class _ChatScreenState extends State<ChatScreen>
               if (_imageSizeNote(message, mine: mine) case final note?) note,
               if (isMedia)
                 Padding(
-                  padding: const EdgeInsets.only(top: Space.u2),
+                  // 8 مش 2: سطر حجم الصورة كان ملزوق في سطر الوقت.
+                  padding: const EdgeInsets.only(top: Space.u8),
                   child: Align(
                     alignment: AlignmentDirectional.centerEnd,
                     // widthFactor: من غيره الـAlign بياخد أقصى عرض متاح،
@@ -6015,7 +6048,16 @@ class _ChatScreenState extends State<ChatScreen>
         return SizedBox(
           width: _scaled(context, Sizes.touchTargetMin, maxFactor: 1.2),
           height: _scaled(context, Sizes.touchTargetMin, maxFactor: 1.2),
-          child: Material(
+          // المواصفة: توهج ذهبي على زر الإرسال/المايك بس.
+          child: Container(
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              // الزر المعطّل من غير توهج: التوهج معناه «فعّال».
+              boxShadow: voiceDisabled
+                  ? context.shadows.none
+                  : context.shadows.goldGlow,
+            ),
+            child: Material(
             color: voiceDisabled
                 ? context.colors.card
                 : (sending
@@ -6076,6 +6118,7 @@ class _ChatScreenState extends State<ChatScreen>
                 ),
               ),
             ),
+          ),
           ),
         );
       },
@@ -6521,7 +6564,6 @@ class _ChatScreenState extends State<ChatScreen>
   Future<void> _openChatMenu() async {
     final OverlayState overlay = Overlay.of(context);
     final RenderBox box = overlay.context.findRenderObject()! as RenderBox;
-    final Size size = box.size;
     final String? value = await showMenu<String>(
       context: context,
       // المسافة من تحت كانت بتتحسب غلط (size.height - top - 48)، فالقائمة

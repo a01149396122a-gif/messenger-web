@@ -10,7 +10,6 @@ import '../../data/models/status.dart';
 import '../../data/status_repository.dart';
 import '../../theme/app_theme.dart';
 import 'status_composer_screen.dart';
-import 'status_image.dart';
 import 'status_ring.dart';
 import '../../theme/status_tokens.dart';
 import 'status_viewer_screen.dart';
@@ -43,14 +42,13 @@ class StatusTray extends StatefulWidget {
   /// للقطات والاختبارات: صور أفاتار جاهزة بالـid، بدل تحميلها من الشبكة.
   final Map<String, ImageProvider>? avatarImages;
 
-  /// عنصر اختياري فوق الشريط (بانر مثلًا) بيتحط قبل الصفوف.
+  /// عنوان جاهز فوق الشريط (قايمة المحادثات بتحطه). لو موجود بيغلب
+  /// [showTitle]/[title].
   final Widget? header;
 
-  /// لما يتفتح، الشريط بيرسم عنوانه بنفسه. الافتراضي مقفول عشان ما
-  /// يتغيّرش شكل أي شاشة موجودة.
+  /// عنوان «شريط الحالات» بالبنية الموحّدة (15 w700 textSecondary، حشوة
+  /// start/end 16 وtop 12 وbottom 6) بدل ما كل شاشة ترسمه بطريقتها.
   final bool showTitle;
-
-  /// نص العنوان لما [showTitle] مفتوح.
   final String title;
 
   @override
@@ -306,6 +304,35 @@ class StatusTrayState extends State<StatusTray> {
     );
   }
 
+  /// عنوان اختياري فوق الشريط. الشاشة اللي بتحط الشريط هي اللي بتقرر
+  /// تعرضه ولا لأ، فمفيش تغيير في سلوك أي شاشة قائمة.
+  Widget _withHeader(BuildContext context, Widget child) {
+    final header = widget.header;
+    final Widget? above = header ??
+        (widget.showTitle
+            ? Padding(
+                padding: EdgeInsetsDirectional.fromSTEB(
+                  context.spacing.lg,
+                  context.spacing.md,
+                  context.spacing.lg,
+                  Space.u6,
+                ),
+                child: Text(
+                  widget.title,
+                  style: context.typography.sectionHeader.copyWith(
+                    color: statusTokensOf(context).textSecondary,
+                  ),
+                ),
+              )
+            : null);
+    if (above == null) return child;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[above, child],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = statusTokensOf(context);
@@ -353,7 +380,10 @@ class StatusTrayState extends State<StatusTray> {
     }
 
     if (_loading && _feed.isEmpty) {
-      return SizedBox(height: Space.u108, child: _StripSkeleton(tokens: t));
+      return _withHeader(
+        context,
+        SizedBox(height: Space.u108, child: _StripSkeleton(tokens: t)),
+      );
     }
 
     final children = <Widget>[
@@ -409,7 +439,7 @@ class StatusTrayState extends State<StatusTray> {
     // يفضل ثابت والاسم يتقص (كان بيفضل u108 فبيطلع overflow ٢px على 2.0).
     final extra =
         MediaQuery.textScalerOf(context).scale(Space.u16) - Space.u16;
-    final strip = SizedBox(
+    final Widget strip = SizedBox(
       // المواصفة: شريط الحالات u108 (أفاتار 52 + الحلقة + الاسم).
       height: Space.u108 + extra,
       child: ListView.separated(
@@ -425,32 +455,7 @@ class StatusTrayState extends State<StatusTray> {
         itemBuilder: (context, index) => children[index],
       ),
     );
-
-    // العنوان والهيدر اختياريين: الشريط في قايمة المحادثات بيرسم عنوانه،
-    // وفي أي شاشة تانية الافتراضي مقفول فالشكل زي ما هو.
-    if (!widget.showTitle && widget.header == null) return strip;
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        if (widget.header != null) widget.header!,
-        if (widget.showTitle)
-          Padding(
-            padding: EdgeInsetsDirectional.fromSTEB(
-              Space.u16,
-              Space.u12,
-              Space.u16,
-              Space.u6,
-            ),
-            child: Text(
-              widget.title,
-              style: context.typography.sectionHeader
-                  .copyWith(color: context.colors.textSecondary),
-            ),
-          ),
-        strip,
-      ],
-    );
+    return _withHeader(context, strip);
   }
 }
 
@@ -473,7 +478,8 @@ Widget _avatar({required String name, required String uid, String? path}) {
 }
 
 /// «إضافة حالة» أو «حالتي» — مثبّت في أول الشريط.
-class _MineTile extends StatelessWidget {  const _MineTile({
+class _MineTile extends StatelessWidget {
+  const _MineTile({
     required this.me,
     required this.mine,
     this.avatarImage,
@@ -527,7 +533,6 @@ class _MineTile extends StatelessWidget {  const _MineTile({
                                 path: me.avatarUrl,
                               )
                             : null,
-                        latest: latest,
                         style: active
                             ? StatusRingStyle.unseen
                             : StatusRingStyle.muted,
@@ -536,15 +541,17 @@ class _MineTile extends StatelessWidget {  const _MineTile({
                   ),
                   // الشارة على حافة الدايرة (٤٥°) مش فوق محتواها: مركزها على
                   // نصف قطر الحلقة (٦٤/٢) وقطرها ٢٢، فإزاحة ٦ برة الصندوق.
+                  // هدف اللمس ٤٨ حتى لو الدايرة المرئية ٢٢: الإزاحة اتظبطت
+                  // عشان مركز الدايرة يفضل في نفس المكان بالظبط.
                   PositionedDirectional(
-                    bottom: -6,
-                    end: -6,
+                    bottom: -14,
+                    end: -14,
                     child: GestureDetector(
                       onTap: onAdd,
                       behavior: HitTestBehavior.opaque,
                       child: SizedBox(
-                        width: 32,
-                        height: 32,
+                        width: Sizes.touchTargetMin,
+                        height: Sizes.touchTargetMin,
                         child: Center(
                           child: Container(
                             width: 22,
@@ -593,11 +600,14 @@ class _MineTile extends StatelessWidget {  const _MineTile({
   }
 }
 
-/// حلقة «حالتي»: مصغّر آخر حالة لو موجودة، وإلا أفاتاري بحلقة متقطعة.
+/// حلقة «حالتي»: أفاتار المستخدم جوه حلقة كاملة زي باقي الشريط.
+///
+/// كانت بتعرض مصغّر آخر حالة، ومع حالة نصية المصغّر بيطلع كلمتين بخط ٩
+/// جوه دايرة ٥٤ — اللي بيبان للمستخدم كنقطة صغيرة مش أفاتار. والحلقة
+/// بتبان «مش متفرج» لما يكون فيه حالة نشطة.
 class _MineRing extends StatelessWidget {
   const _MineRing({
     required this.me,
-    required this.latest,
     required this.style,
     this.avatarImage,
     this.avatar,
@@ -606,181 +616,19 @@ class _MineRing extends StatelessWidget {
   final AppUser me;
   final ImageProvider? avatarImage;
   final Widget? avatar;
-  final StatusItem? latest;
   final StatusRingStyle style;
 
   @override
   Widget build(BuildContext context) {
-    final t = statusTokensOf(context);
-    final item = latest;
-    if (item == null) {
-      return StatusRing(
-        initial: me.initial,
-        seed: me.displayName.isEmpty ? me.username : me.displayName,
-        avatarUrl: me.avatarUrl,
-        avatarImage: avatarImage,
-        avatar: avatar,
-        style: style,
-      );
-    }
-
-    return SizedBox(
-      width: 64,
-      height: 64,
-      child: Stack(
-        alignment: Alignment.center,
-        children: <Widget>[
-          Positioned.fill(
-            child: CustomPaint(
-              painter: _ThumbRingPainter(color: t.brandPrimary),
-            ),
-          ),
-          SizedBox(
-            width: 54,
-            height: 54,
-            child: ClipOval(
-              child: item.isVideo && (item.mediaPath ?? '').isNotEmpty
-                  ? _ThumbVideo(item: item)
-                  : item.isImage && (item.mediaPath ?? '').isNotEmpty
-                      ? StatusImage(
-                          path: item.mediaPath!,
-                          fit: BoxFit.cover,
-                          errorWidget: const _ThumbFallback(),
-                        )
-                      : item.isText
-                          ? _ThumbText(item: item)
-                          : const _ThumbFallback(),
-            ),
-          ),
-        ],
-      ),
+    return StatusRing(
+      initial: me.initial,
+      seed: me.displayName.isEmpty ? me.username : me.displayName,
+      avatarUrl: me.avatarUrl,
+      avatarImage: avatarImage,
+      avatar: avatar,
+      style: style,
     );
   }
-}
-
-/// معاينة حالة **نصية** جوه الدايرة: أول كلمتين بخط صغير على لون الحالة.
-///
-/// زي واتساب: النص هو معاينة الحالة نفسها مش بديل أفاتار. المهم إنه يفضل
-/// صغير: بنلغي تكبير الخط جوه الدايرة عشان مع تكبير 2.0 ما يطلعش نص ضخم
-/// بيخرج من الدايرة.
-class _ThumbText extends StatelessWidget {
-  const _ThumbText({required this.item});
-
-  final StatusItem item;
-
-  @override
-  Widget build(BuildContext context) {
-    final words =
-        item.displayText.trim().split(RegExp(r'\s+')).take(2).join(' ');
-    return ColoredBox(
-      color: Color(item.backgroundColor ?? statusBackgroundColors.first),
-      child: Center(
-        child: MediaQuery.withNoTextScaling(
-          child: Padding(
-            padding: const EdgeInsets.all(Space.u3),
-            child: Text(
-              words,
-              textAlign: TextAlign.center,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              textDirection: statusTextDirection(words),
-              style: const TextStyle(
-                fontSize: statusFont9,
-                height: 1.15,
-                color: statusMatWhite,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// مصغّر حالة **فيديو** جوه الدايرة: أيقونة تشغيل والمدة.
-///
-/// مش عنصر فيديو حقيقي: على الويب الفيديو عنصر HTML بيتحط فوق الكانفس
-/// والقص الدائري مش بيتطبق عليه، فكان بيطلع مربع فوق الدايرة. البوستر
-/// الحقيقي محتاج نخزّن فريم وقت النشر — ده الخطوة الجاية.
-class _ThumbVideo extends StatelessWidget {
-  const _ThumbVideo({required this.item});
-
-  final StatusItem item;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = statusTokensOf(context);
-    final ms = item.durationMs;
-    // المدة من الثواني الكاملة: 59.6ث بتبقى «1:00» مش «0:60».
-    final total = ms == null ? 0 : (ms / 1000).round();
-    final duration =
-        '${total ~/ 60}:${(total % 60).toString().padLeft(2, '0')}';
-    return ColoredBox(
-      color: t.surfaceSubtle,
-      child: Center(
-        child: MediaQuery.withNoTextScaling(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(
-                Icons.play_arrow_rounded,
-                size: 24,
-                color: t.textSecondary,
-              ),
-              if (ms != null && ms > 0)
-                Text(
-                  statusDurationLabel(ms),
-                  style: TextStyle(
-                    fontSize: statusFont9,
-                    height: 1.1,
-                    color: t.textSecondary,
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// بديل لما مفيش صورة أصلاً: دايرة رمادية وأيقونة شخص رمادية.
-class _ThumbFallback extends StatelessWidget {
-  const _ThumbFallback();
-
-  @override
-  Widget build(BuildContext context) {
-    final t = statusTokensOf(context);
-    return ColoredBox(
-      color: t.surfaceSubtle,
-      child: Center(
-        child: Icon(Icons.person, size: Sizes.iconXl, color: t.textSecondary),
-      ),
-    );
-  }
-}
-
-class _ThumbRingPainter extends CustomPainter {
-  const _ThumbRingPainter({required this.color});
-
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = Sizes.storyRingWidth
-      ..color = color;
-    canvas.drawCircle(
-      Offset(size.width / 2, size.height / 2),
-      (size.width - Sizes.storyRingWidth) / 2,
-      paint,
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _ThumbRingPainter old) => old.color != color;
 }
 
 /// عنصر شخص عنده حالات.
@@ -894,7 +742,8 @@ class _StripSkeleton extends StatelessWidget {
     return ListView.separated(
       scrollDirection: Axis.horizontal,
       physics: const NeverScrollableScrollPhysics(),
-      padding: const EdgeInsets.only(top: Space.u12, bottom: Space.u10, left: Space.u16, right: Space.u16),
+      padding: const EdgeInsetsDirectional.fromSTEB(
+          Space.u16, Space.u12, Space.u16, Space.u10),
       itemCount: 4,
       separatorBuilder: (_, __) => const SizedBox(width: Space.u12),
       itemBuilder: (context, index) => Column(

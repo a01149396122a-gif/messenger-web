@@ -6,6 +6,7 @@ import '../../data/models/app_user.dart';
 import '../../data/models/message.dart';
 import '../../design/app_motion.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/design_tokens.dart';
 import '../../widgets/app_empty_state.dart';
 import '../chat/chat_screen.dart';
 import '../settings/settings_widgets.dart';
@@ -139,7 +140,33 @@ class _StarredScreenState extends State<StarredScreen> {
                               : m.isVoice
                                   ? 'رسالة صوتية'
                                   : m.content;
-                      return ListTile(
+                      // المواصفة: كارت لكل رسالة محفوظة (card + حد ذهبي
+                      // رفيع + r16 + ظل card) بمسافة 16×6.
+                      return Container(
+                        margin: const EdgeInsets.symmetric(
+                          horizontal: Space.u16,
+                          vertical: Space.u6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: context.colors.card,
+                          border: Border.all(
+                            color: context.colors.accentGoldBorder,
+                            width: Sizes.borderWidth,
+                          ),
+                          borderRadius: BorderRadius.circular(Radii.r16),
+                          boxShadow: context.shadows.card,
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        // ListTile بيرسم خلفيته وripple على أقرب Material؛
+                        // الـDecoratedBox اللي حواليه بيخفيهم، فبنحط Material
+                        // شفاف في النص.
+                        child: Material(
+                          type: MaterialType.transparency,
+                          child: ListTile(
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: Space.u12,
+                          vertical: Space.u12,
+                        ),
                         onTap: widget.me == null ? null : () => _open(m),
                         title: Text(
                           label,
@@ -150,9 +177,17 @@ class _StarredScreenState extends State<StarredScreen> {
                         subtitle: Text(when, style: context.texts.bodySmall),
                         trailing: IconButton(
                           tooltip: 'شيلها',
-                          icon: Icon(Icons.star, color: context.colors.warning),
+                          // المواصفة: نجمة 16 بلون accentGold. كانت بلون
+                          // warning وكانت بتترسم من غير ما تبان.
+                          icon: Icon(
+                            Icons.star,
+                            size: Sizes.iconXs,
+                            color: context.colors.accentGold,
+                          ),
                           onPressed: () => _unstar(m),
                         ),
+                        ),
+                          ),
                       );
                     },
                   ),

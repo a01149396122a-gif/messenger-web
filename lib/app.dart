@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'design/app_motion.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -23,7 +24,6 @@ import 'data/profile_cache.dart';
 import 'data/presence_service.dart';
 import 'data/self_setup_channel.dart';
 import 'data/theme_mode_service.dart';
-import 'data/theme_preset_service.dart';
 import 'data/delivery_marker.dart';
 import 'data/user_realtime.dart';
 import 'data/supabase_chat_repository.dart';
@@ -42,6 +42,7 @@ import 'features/update/update_gate.dart';
 import 'design/app_design.dart';
 import 'design/app_text_scale.dart';
 import 'theme/app_theme.dart';
+import 'theme/design_tokens.dart';
 import 'theme/arabic_material_localizations.dart';
 
 class MessengerApp extends StatelessWidget {
@@ -50,21 +51,19 @@ class MessengerApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // الوضع الافتراضي داكن، والفاتح/حسب النظام اختياري من الإعدادات.
-    return ListenableBuilder(
-      // الوضع والباليت مع بعض: تغيير أي واحد يعيد بناء MaterialApp فورًا،
-      // وMaterialApp بيعمل AnimatedTheme بالمدة اللي تحت.
-      listenable: Listenable.merge(<Listenable>[
-        ThemeModeService.instance.mode,
-        activePreset,
-        activeDesign,
-      ]),
-      builder: (context, _) => ValueListenableBuilder<ThemeMode>(
+    return ValueListenableBuilder<ThemeMode>(
       valueListenable: ThemeModeService.instance.mode,
       builder: (context, mode, _) => MaterialApp(
       title: appBranding.appName,
       // زر الرجوع الافتراضي يقول «رجوع» لقارئ الشاشة زي زر المحادثة.
+      // التطبيق عربي بس: من غير locale صريح فلاتر بياخد لغة النظام، وعلى
+      // الويب بقت en-US — وده اللي بيخلّي الصفحة تعلن lang=en-US واتجاهها
+      // ltr (سكرول القوايم والاتجاه العام بيتأثروا).
+      locale: const Locale('ar'),
+      supportedLocales: const <Locale>[Locale('ar')],
       localizationsDelegates: <LocalizationsDelegate<dynamic>>[
         ArabicMaterialLocalizations.delegate,
+        _ArabicCupertinoLocalizations.delegate,
         DefaultWidgetsLocalizations.delegate,
       ],
       debugShowCheckedModeBanner: false,
@@ -82,10 +81,28 @@ class MessengerApp extends StatelessWidget {
       // RTL من أول يوم
       builder: (context, child) => Directionality(
         textDirection: TextDirection.rtl,
-        // تكبير الخط على مستوى التطبيق: خط النظام × إعداد التطبيق.
-        // بوابة التحديث حوالين كل الشاشات: بتقرا app_config وتنبّه لو
-        // فيه نسخة أحدث، وتقفل بس لو النسخة دي مش مسموحة خلاص.
-        child: AppTextScale(
+        // التولتيب: الافتراضي أبيض على أسود، فكان بيطلع صندوق أبيض بيغطي
+        // الهيدر الغامق. بنلوّنه من باليت التطبيق في الوضعين.
+        child: Theme(
+          data: Theme.of(context).copyWith(
+            tooltipTheme: TooltipThemeData(
+              decoration: BoxDecoration(
+                color: context.colors.card,
+                borderRadius: BorderRadius.circular(Radii.r8),
+                border: Border.all(color: context.colors.border),
+              ),
+              textStyle: context.typography.meta
+                  .copyWith(color: context.colors.textPrimary),
+              padding: EdgeInsetsDirectional.symmetric(
+                horizontal: Space.u12,
+                vertical: Space.u8,
+              ),
+            ),
+          ),
+          // تكبير الخط على مستوى التطبيق: خط النظام × إعداد التطبيق.
+          // بوابة التحديث حوالين كل الشاشات: بتقرا app_config وتنبّه لو
+          // فيه نسخة أحدث، وتقفل بس لو النسخة دي مش مسموحة خلاص.
+          child: AppTextScale(
           child: CallScreenHost(
             // بوابة القفل جوّه حاضنة المكالمات وفوق كل الشاشات: القفل
             // بيغطي المحتوى، والمكالمة الواردة بتفضل تظهر فوقه.
@@ -93,10 +110,10 @@ class MessengerApp extends StatelessWidget {
               child: UpdateGate(child: child ?? const SizedBox.shrink()),
             ),
           ),
+          ),
         ),
       ),
       home: const AuthGate(),
-      ),
       ),
     );
   }
@@ -541,4 +558,30 @@ class _ErrorScreen extends StatelessWidget {
   }
 }
 
+/// Cupertino مش مستخدم في الواجهة، لكن MaterialApp بيطبع Warning (وبيفشّل
+/// التستات) لو مفيش delegate بيدعم العربية. الـdelegate الافتراضي بيدعم
+/// en بس، فبنلفّ واحد بيقول «مدعوم» وبيرجّع نفس النصوص الافتراضية.
+class _ArabicCupertinoLocalizations extends DefaultCupertinoLocalizations {
+  const _ArabicCupertinoLocalizations();
 
+  static const LocalizationsDelegate<CupertinoLocalizations> delegate =
+      _ArabicCupertinoDelegate();
+
+  @override
+  String get backButtonLabel => 'رجوع';
+}
+
+class _ArabicCupertinoDelegate
+    extends LocalizationsDelegate<CupertinoLocalizations> {
+  const _ArabicCupertinoDelegate();
+
+  @override
+  bool isSupported(Locale locale) => true;
+
+  @override
+  Future<CupertinoLocalizations> load(Locale locale) async =>
+      const _ArabicCupertinoLocalizations();
+
+  @override
+  bool shouldReload(_ArabicCupertinoDelegate old) => false;
+}

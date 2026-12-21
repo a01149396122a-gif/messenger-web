@@ -302,8 +302,10 @@ class _SearchMessagesSheetState extends State<SearchMessagesSheet> {
                         final m = _results[index];
                         final local = m.createdAt.toLocal();
                         final clock = Ar.clock(local);
+                        // المواصفة: صف النتيجة 68 على الأقل، حشوة H16 V10.
+                        // ListTile مفيهاش constraints في 3.50، فبنلفّها في
+                        // ConstrainedBox.
                         return ConstrainedBox(
-                          // المواصفة: صف النتيجة 68 على الأقل.
                           constraints: BoxConstraints(
                             minHeight: Space.u64 + Space.u4,
                           ),
@@ -329,7 +331,7 @@ class _SearchMessagesSheetState extends State<SearchMessagesSheet> {
                             '${Ar.dayMonth(local)} · $clock',
                             style: context.typography.meta.copyWith(
                               color: context.colors.textSecondary,
-                              fontFeatures: const [FontFeature.tabularFigures()],
+                              
                             ),
                           ),
                           onTap: () => Navigator.of(context).pop(m),
