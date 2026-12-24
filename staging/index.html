@@ -4,6 +4,30 @@
      بيحدد الاتجاه من Directionality، فالوصف هنا يكفي. -->
 <html lang="ar">
 <head>
+  <!-- كاش: Flutter بيعمل service worker بيخدم الباندل من الكاش الأول،
+       فالمستخدم كان بيشوف نسخة قديمة بعد كل نشر. بنشيل تسجيله تمامًا؛
+       الـsw.js بتاعنا network-first وبيغطي الـPWA. -->
+  <script>
+    (function () {
+      try {
+        if ('serviceWorker' in navigator) {
+          navigator.serviceWorker.getRegistrations().then(function (rs) {
+            rs.forEach(function (r) {
+              var u = (r.active && r.active.scriptURL) || '';
+              if (u.indexOf('flutter_service_worker') >= 0) r.unregister();
+            });
+          });
+        }
+        if (window.caches) {
+          caches.keys().then(function (ks) {
+            ks.forEach(function (k) {
+              if (k.indexOf('flutter') === 0) caches.delete(k);
+            });
+          });
+        }
+      } catch (e) {}
+    }());
+  </script>
   <base href="/messenger-web/staging/">
 
   <meta charset="UTF-8">
