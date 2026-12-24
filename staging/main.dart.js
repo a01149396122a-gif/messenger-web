@@ -169420,7 +169420,7 @@ p=a1.x==null
 if(p)k=a0==="image"||a0==="file"||a0==="voice"||r
 else k=!1
 j=a0==="file"&&!a1.ghD()&&p&&B.b.U(a1.e).length===0&&a1.z==null&&!a1.gafA()&&!l&&!m
-i=a0==="image"&&p&&B.b.U(a1.e).length===0&&a1.z==null&&!a1.gafA()&&!m
+i=a0==="image"&&p&&B.b.U(a1.e).length===0&&a1.z==null&&!a1.gafA()
 h=r&&p&&B.b.U(a1.e).length===0&&a1.z==null
 a0=a1.ax
 r=a0==null
