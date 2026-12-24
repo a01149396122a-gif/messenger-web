@@ -170066,7 +170066,7 @@ p=o.c
 p.toString
 p=o.ab6(p)
 o.a.toString
-return new A.a5W(n,s,r,q,o.z,o.x3,a,p,!0,o.tY,o.jC,o.o8,"\u0628\u0646\u0633\u062c\u0644 "+A.bWy(o.hB),A.aG(B.e.j(10))+" \u062f\u0642\u0627\u064a\u0642 \u0628\u0627\u0644\u0643\u062a\u064a\u0631",o.gbax(),new A.bk9(o),o.gaVB(),new A.bka(o),new A.bkb(o),new A.bkc(o),o.gbd2(),new A.bkd(o),new A.bke(o),o.hm,null)},
+return new A.a5W(n,s,r,q,o.z,o.x3,a,p,!0,o.tY,o.jC,o.o8,"\u0628\u0646\u0633\u062c\u0644 "+A.bWy(o.hB),A.aG(B.e.j(15))+" \u062f\u0642\u0627\u064a\u0642 \u0628\u0627\u0644\u0643\u062a\u064a\u0631",o.gbax(),new A.bk9(o),o.gaVB(),new A.bka(o),new A.bkb(o),new A.bkc(o),o.gbd2(),new A.bkd(o),new A.bke(o),o.hm,null)},
 bcB(){var s=this.c
 s.toString
 A.a0(s,!1).bN(A.dC(new A.bmi(this),0.96,0.12,B.aD,t.H))},
@@ -172080,7 +172080,7 @@ A.bnw.prototype={
 $1(a){var s=this.a
 if(s.c==null)return
 s.m(new A.bns(s))
-if(s.hB>=600){s.bf("\u0627\u0644\u062a\u0633\u062c\u064a\u0644 \u0637\u0648\u064a\u0644 \u2014 \u0648\u0642\u0641\u0646\u0627\u0647 \u0639\u0646\u062f \u0661\u0660 \u062f\u0642\u0627\u064a\u0642")
+if(s.hB>=900){s.bf("\u0627\u0644\u062a\u0633\u062c\u064a\u0644 \u0637\u0648\u064a\u0644 \u2014 \u0648\u0642\u0641\u0646\u0627\u0647 \u0639\u0646\u062f \u0661\u0660 \u062f\u0642\u0627\u064a\u0642")
 s.DF()}},
 $S:24}
 A.bns.prototype={
