@@ -28,13 +28,13 @@
   <title>رسايل</title>
   <link rel="manifest" href="manifest.json">
 
-  <!-- تحميل مسبق: main.dart.js أكبر ملف في أول فتح، فبنبدأ تنزيله بدري.
+  <!-- تحميل مسبق: main.dart.js?v=6426412067 أكبر ملف في أول فتح، فبنبدأ تنزيله بدري.
        canvaskit نفسه بييجي من gstatic (tool/deploy_web.sh بيمسح النسخة
        المحلية من الموقع)، فالـpreload القديم بتاع canvaskit/canvaskit.wasm
        كان بيروح 404 على الموقع الحقيقي — طلب زيادة من غير فايدة. بدله
        preconnect لنفس السيرفر اللي بيجيب canvaskit، عشان الـTLS يبقى
        جاهز قبل الطلب. -->
-  <link rel="preload" href="main.dart.js" as="script">
+  <link rel="preload" href="main.dart.js?v=6426412067" as="script">
   <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
 
   <style>
@@ -166,7 +166,7 @@
     }());
   </script>
 
-  <script src="flutter_bootstrap.js" async></script>
+  <script src="flutter_bootstrap.js?v=4ea92e261d" async></script>
 
   <!--
     عناصر المحرك المخفية للحقول: Flutter بيعمل جوه flt-text-editing-host
