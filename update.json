@@ -1,7 +1,7 @@
 {
-  "latest_build": 206,
-  "latest_version": "0.3.150+206",
-  "download_url": "https://github.com/a01149396122a-gif/messenger/releases/download/v0.3.150.206/app-release-0.3.150.apk",
-  "release_notes": "تحديد مهلة لكل نوع طلب، وأخطاء بقت توصل للشاشة بدل ما تتبلع، وإصلاحات: اختيار الرسالة على الميديا، حذف عندي بيقول السبب، بحث الملصقات، البحث في الإعدادات، المكالمات، شيت المشاركة",
+  "latest_build": 207,
+  "latest_version": "0.3.150+207",
+  "download_url": "https://github.com/a01149396122a-gif/messenger/releases/download/v0.3.150.207/app-release-0.3.150.apk",
+  "release_notes": "علامة الاستلام اتصلحت: الرسايل بقت بتتحسم من السيرفر بدل الساعة الأبدية، واللي فشلت بتتعلم فاشلة بزر حاول تاني",
   "min_supported_build": 1
 }
