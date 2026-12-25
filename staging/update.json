@@ -1,7 +1,7 @@
 {
-  "latest_build": 199,
-  "latest_version": "0.3.145+199",
-  "download_url": "https://github.com/a01149396122a-gif/messenger-releases/releases/download/v0.3.145.199/messenger-0.3.145.199-arm64-v8a.apk",
-  "release_notes": "صورة المجموعة بتظهر، الخروج من المجموعة يقفل الكومبوزر، فلتر الفائتة والنجمة اتصلحوا، إصلاحات الميديا والبحث",
+  "latest_build": 200,
+  "latest_version": "0.3.146+200",
+  "download_url": "https://github.com/a01149396122a-gif/messenger-releases/releases/download/v0.3.146.200/messenger-0.3.146.200-arm64-v8a.apk",
+  "release_notes": "شريط الحالات اشتغل، إصلاحات المجموعات والمكالمات والملصقات، إصلاحات الميديا، الخروج من المجموعة يقفل الكومبوزر",
   "min_supported_build": 1
 }
