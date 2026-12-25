@@ -1,7 +1,7 @@
 {
-  "latest_build": 176,
-  "latest_version": "0.3.139+176",
-  "download_url": "https://github.com/a01149396122a-gif/messenger-releases/releases/download/v0.3.139.176/messenger-0.3.139.176-arm64-v8a.apk",
-  "release_notes": "تشخيص ادق للرسايل الصوتية اللي مش بتشتغل",
+  "latest_build": 204,
+  "latest_version": "0.3.150+204",
+  "download_url": "https://github.com/a01149396122a-gif/messenger-releases/releases/download/v0.3.150.204/messenger-0.3.150.204-arm64-v8a.apk",
+  "release_notes": "الوقت مش مقصوص، مفيش reload في نص الاستخدام، قفل لوحة الملصقات، أفاتار فورية، إصلاحات الميديا",
   "min_supported_build": 1
 }
