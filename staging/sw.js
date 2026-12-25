@@ -1,7 +1,7 @@
 // Service worker for the messenger PWA.
 //
 // القاعدة اللي بتحمي من النسخة القديمة: أي ملف اسمه فيه رقم البناء
-// (main.dart.js?v=6426412067 و flutter_bootstrap.js?v=4ea92e261d) بيتخدم من الكاش،
+// (main.dart.js?v=00536a43fb و flutter_bootstrap.js?v=72a02b017b) بيتخدم من الكاش،
 // والاسم بيتغير مع كل بناء — يعني مفتاح كاش جديد، فمستحيل يتخدم باندل قديم.
 //
 // index.html و version.json بيفضلوا network-first: النسخة المحفوظة بتتخدم
@@ -72,7 +72,7 @@ const isStamped = (href) => STAMPED.some((re) => re.test(href));
 const isCdn = (url) => CDN_HOSTS.indexOf(url.hostname) !== -1;
 
 // ── سقف المدخلات ────────────────────────────────────────────────────
-// رقم البناء اللي في آخر الـquery (main.dart.js?v=6426412067).
+// رقم البناء اللي في آخر الـquery (main.dart.js?v=00536a43fb).
 const stampOf = (href) => {
   const match = /[?&]v=([0-9]+)/.exec(href);
   return match ? parseInt(match[1], 10) : -1;
