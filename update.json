@@ -1,7 +1,7 @@
 {
-  "latest_build": 193,
-  "latest_version": "0.3.139+193",
-  "download_url": "https://github.com/a01149396122a-gif/messenger-releases/releases/download/v0.3.139.193/messenger-0.3.139.193-arm64-v8a.apk",
-  "release_notes": "٨١ إصلاح: الصور والألبومات، شكل الفقاعة، شيب الريأكشن، الإعدادات، الميديا، المجموعات، وطبقة البيانات",
+  "latest_build": 194,
+  "latest_version": "0.3.140+194",
+  "download_url": "https://github.com/a01149396122a-gif/messenger-releases/releases/download/v0.3.140.194/messenger-0.3.140.194-arm64-v8a.apk",
+  "release_notes": "سقف الصورة بقى 200 ميجا، إرسال GIF اتصلح، و11 إصلاح في طبقة البيانات",
   "min_supported_build": 1
 }
