@@ -46,7 +46,7 @@ const MAX_ENTRIES = 60;
 // العلامة اللي tool/deploy_web.sh بيبدّلها برقم البناء. مكتوبة مقطّعة
 // (__SW_ + BUILD__) عشان سكربت النشر ما يلاقيش النص ده في المقارنة
 // اللي تحت ويبدّله هو كمان.
-const STAMPED_BUILD = '283';
+const STAMPED_BUILD = '285';
 const PLACEHOLDER = '__SW_' + 'BUILD__';
 
 function buildFromScriptUrl() {
