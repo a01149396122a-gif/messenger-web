@@ -28,13 +28,13 @@
   <title>رسايل</title>
   <link rel="manifest" href="manifest.json">
 
-  <!-- تحميل مسبق: main.dart.js?v=266 أكبر ملف في أول فتح، فبنبدأ تنزيله بدري.
+  <!-- تحميل مسبق: main.dart.js?v=267 أكبر ملف في أول فتح، فبنبدأ تنزيله بدري.
        canvaskit نفسه بييجي من gstatic (tool/deploy_web.sh بيمسح النسخة
        المحلية من الموقع)، فالـpreload القديم بتاع canvaskit/canvaskit.wasm
        كان بيروح 404 على الموقع الحقيقي — طلب زيادة من غير فايدة. بدله
        preconnect لنفس السيرفر اللي بيجيب canvaskit، عشان الـTLS يبقى
        جاهز قبل الطلب. -->
-  <link rel="preload" href="main.dart.js?v=266" as="script">
+  <link rel="preload" href="main.dart.js?v=267" as="script">
   <!-- الخطوط اللي التطبيق بيرسم بيها أول إطار. من غيرهم المتصفح بيكتشفهم
        بعد ما الباندل يخلص ويشتغل، فبينزلوا بعديه بدل ما ينزلوا معاه
        (القياس: الباندل خلص ٦٧٥٦ms والخطوط خلصت ٨٥٩٢ms — يعني ~١٫١ ثانية
@@ -180,7 +180,7 @@
     }());
   </script>
 
-  <script src="flutter_bootstrap.js?v=266" async></script>
+  <script src="flutter_bootstrap.js?v=267" async></script>
 
   <!--
     عناصر المحرك المخفية للحقول: Flutter بيعمل جوه flt-text-editing-host
