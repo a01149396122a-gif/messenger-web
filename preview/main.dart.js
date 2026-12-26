@@ -173481,7 +173481,7 @@ if(c==null)r=b?s.c:s.b
 else r=c
 l=t.p
 q=A.b([],l)
-if(a.w!=null)q.push(new A.K(B.a1I,A.r("\u062a\u0645 \u062a\u0639\u062f\u064a\u0644",m,m,m,m,m,m,A.c0(m,m,s.f,m,m,m,m,m,m,m,m,10,m,m,m,m,m,!0,m,m,m,m,m,m,m,m),m,m,m),m))
+if(a.w!=null&&a.x==null)q.push(new A.K(B.a1I,A.r("\u062a\u0645 \u062a\u0639\u062f\u064a\u0644",m,m,m,m,m,m,A.c0(m,m,s.f,m,m,m,m,m,m,m,m,10,m,m,m,m,m,!0,m,m,m,m,m,m,m,m),m,m,m),m))
 p=A.b([A.r("\u2066"+A.A8(a.r)+"\u2069",m,m,m,m,m,m,n.Yv(s,b,r),m,m,m)],l)
 if(b&&a.x==null){l=A.b([B.f2],l)
 o=n.lq.h(0,a.a)
@@ -176402,7 +176402,7 @@ s.BK()
 r=s.b.c
 s.k()
 q=r+2
-if(n.w!=null){n=a.Z(k)
+if(n.w!=null&&n.x==null){n=a.Z(k)
 n=A.ea(o,o,o,o,o,o,o,o,o,(n==null?B.hn:n).w.bi(B.auE),"\u062a\u0645 \u062a\u0639\u062f\u064a\u0644")
 l=A.bb(a,B.a7)
 l=l==null?o:l.gbw()
