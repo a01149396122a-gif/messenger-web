@@ -28,13 +28,13 @@
   <title>Kokly</title>
   <link rel="manifest" href="manifest.json">
 
-  <!-- تحميل مسبق: main.dart.js?v=7c100ecee45a أكبر ملف في أول فتح، فبنبدأ تنزيله بدري.
+  <!-- تحميل مسبق: main.dart.js?v=e61feda17536 أكبر ملف في أول فتح، فبنبدأ تنزيله بدري.
        canvaskit نفسه بييجي من gstatic (tool/deploy_web.sh بيمسح النسخة
        المحلية من الموقع)، فالـpreload القديم بتاع canvaskit/canvaskit.wasm
        كان بيروح 404 على الموقع الحقيقي — طلب زيادة من غير فايدة. بدله
        preconnect لنفس السيرفر اللي بيجيب canvaskit، عشان الـTLS يبقى
        جاهز قبل الطلب. -->
-  <link rel="preload" href="main.dart.js?v=7c100ecee45a" as="script">
+  <link rel="preload" href="main.dart.js?v=e61feda17536" as="script">
   <!-- الخطوط اللي التطبيق بيرسم بيها أول إطار. من غيرهم المتصفح بيكتشفهم
        بعد ما الباندل يخلص ويشتغل، فبينزلوا بعديه بدل ما ينزلوا معاه
        (القياس: الباندل خلص ٦٧٥٦ms والخطوط خلصت ٨٥٩٢ms — يعني ~١٫١ ثانية
@@ -45,9 +45,10 @@
   <link rel="preload" href="assets/FontManifest.json" as="fetch" type="application/json" crossorigin>
   <link rel="preload" href="assets/fonts/MaterialIcons-Regular.otf" as="font" type="font/otf" crossorigin>
   <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
-  <!-- قاعدة البيانات: أول نداء REST بيدفع تمن DNS + TCP + TLS كامل،
-       والتكلفة الثابتة للنداء ~٣٠٠–٤٢٠ مللي (TTFB). فتح الاتصال بدري
-       بيشيلها من أول نداء. -->
+  <!-- قاعدة البيانات: أول نداء REST هو اللي بيدفع تمن الـDNS والتوافق وTLS
+       كامل. القياس: التكلفة الثابتة للنداء الواحد ~٣٠٠–٤٢٠ مللي (TTFB)،
+       ففتح الاتصال بدري بيشيلها من أول نداء. dns-prefetch احتياطي
+       للمتصفحات اللي بتتجاهل preconnect على اتصال ضعيف. -->
   <link rel="preconnect" href="https://mgfjceiordojeptwtspy.supabase.co" crossorigin>
   <link rel="dns-prefetch" href="https://mgfjceiordojeptwtspy.supabase.co">
 
@@ -180,7 +181,7 @@
     }());
   </script>
 
-  <script src="flutter_bootstrap.js?v=7c100ecee45a" async></script>
+  <script src="flutter_bootstrap.js?v=e61feda17536" async></script>
 
   <!--
     عناصر المحرك المخفية للحقول: Flutter بيعمل جوه flt-text-editing-host
@@ -251,14 +252,19 @@
   </script>
 
   <!-- PWA: service worker (network-first) so the app installs and works
-       offline without breaking the "no stale bundle" rule above. -->
+       offline without breaking the "no stale bundle" rule above.
+
+       تسجيل واحد بس على الـscope: لو فيه تسجيل موجود (نسخة أقدم من
+       التطبيق، أو SW تاني على نفس المسار)، بنسيب المتصفح يحدّثه بنفسه
+       بدل ما نسجّل فوقه — التسجيل التاني بيستبدل الأول وبيعمل دورة
+       تثبيت/إلغاء تظهر للمستخدم كإعادة تحميل. -->
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', function () {
         navigator.serviceWorker.getRegistrations().then(function (regs) {
           var scope = new URL('./', location.href).href;
           for (var i = 0; i < regs.length; i++) {
-            if (regs[i].scope === scope) return; // مسجّل بالفعل
+            if (regs[i].scope === scope) return; // مفيش تسجيل تاني
           }
           navigator.serviceWorker.register('sw.js').catch(function () {});
         }).catch(function () {
