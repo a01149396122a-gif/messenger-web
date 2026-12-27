@@ -28,13 +28,13 @@
   <title>Kokly</title>
   <link rel="manifest" href="manifest.json">
 
-  <!-- تحميل مسبق: main.dart.js?v=7de81a777ead أكبر ملف في أول فتح، فبنبدأ تنزيله بدري.
+  <!-- تحميل مسبق: main.dart.js?v=f29752c11677 أكبر ملف في أول فتح، فبنبدأ تنزيله بدري.
        canvaskit نفسه بييجي من gstatic (tool/deploy_web.sh بيمسح النسخة
        المحلية من الموقع)، فالـpreload القديم بتاع canvaskit/canvaskit.wasm
        كان بيروح 404 على الموقع الحقيقي — طلب زيادة من غير فايدة. بدله
        preconnect لنفس السيرفر اللي بيجيب canvaskit، عشان الـTLS يبقى
        جاهز قبل الطلب. -->
-  <link rel="preload" href="main.dart.js?v=7de81a777ead" as="script">
+  <link rel="preload" href="main.dart.js?v=f29752c11677" as="script">
   <!-- الخطوط اللي التطبيق بيرسم بيها أول إطار. من غيرهم المتصفح بيكتشفهم
        بعد ما الباندل يخلص ويشتغل، فبينزلوا بعديه بدل ما ينزلوا معاه
        (القياس: الباندل خلص ٦٧٥٦ms والخطوط خلصت ٨٥٩٢ms — يعني ~١٫١ ثانية
@@ -209,7 +209,7 @@
     }());
   </script>
 
-  <script src="flutter_bootstrap.js?v=7de81a777ead" async></script>
+  <script src="flutter_bootstrap.js?v=f29752c11677" async></script>
 
   <!--
     عناصر المحرك المخفية للحقول: Flutter بيعمل جوه flt-text-editing-host
@@ -289,15 +289,32 @@
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', function () {
+        var current = new URL('sw.js', location.href).href;
+        var had = false;
         navigator.serviceWorker.getRegistrations().then(function (regs) {
-          var scope = new URL('./', location.href).href;
-          for (var i = 0; i < regs.length; i++) {
-            if (regs[i].scope === scope) return; // مفيش تسجيل تاني
+          // **كل تسجيل قديم بيتشال.** كانت التسجيلات بتتراكم: نسخة
+          // `preview/b279` و`b283` و`b285` بتفضل مسجّلة، والجديد بيفضل
+          // `waiting` فالتحديث التلقائي ما بيحصلش أبدًا.
+          return Promise.all(regs.map(function (reg) {
+            var url = (reg.active && reg.active.scriptURL) ||
+                      (reg.waiting && reg.waiting.scriptURL) ||
+                      (reg.installing && reg.installing.scriptURL) || '';
+            if (url === current) { had = true; return null; }
+            return reg.unregister();
+          }));
+        }).catch(function () {}).then(function () {
+          if (had) {
+            // التسجيل الحالي موجود: مفيش داعي لتسجيل تاني.
+            //
+            // **مش بنبعت `SKIP_WAITING` من هنا.** `web/sw.js` فيه قرار
+            // موثّق (٢٠٢٥-١٢-٢٥) إن الـSW الجديد يستنى في `waiting` بدل ما
+            // ياخد تحكم في تاب شغال: التبديل في نص الجلسة كان بيعرض شاشة
+            // البوت للمستخدم (الجرد: 105540). التفعيل اليدوي مسموح من
+            // الصفحة بعد ما المستخدم يوافق، مش تلقائي عند التحميل.
+            return null;
           }
-          navigator.serviceWorker.register('sw.js').catch(function () {});
-        }).catch(function () {
-          navigator.serviceWorker.register('sw.js').catch(function () {});
-        });
+          return navigator.serviceWorker.register('sw.js').catch(function () {});
+        }).catch(function () {});
       });
     }
   </script>
