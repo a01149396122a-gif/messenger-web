@@ -1,7 +1,9 @@
 {
-  "latest_build": 208,
-  "latest_version": "0.3.150+208",
-  "download_url": "https://github.com/a01149396122a-gif/messenger/releases/download/v0.3.150.208/app-release-0.3.150.apk",
-  "release_notes": "المرفقات على الويب اتصلحت (المعرض وملفات وصوت)، معلومات الجروب بتعرض مدة الاختفاء الحقيقية، وفتح الشات أسرع",
-  "min_supported_build": 1
+  "latest_build": 342,
+  "latest_version": "0.3.150+342",
+  "download_url": "https://github.com/a01149396122a-gif/messenger/releases/download/v0.3.150.342/app-release.apk",
+  "release_notes": "",
+  "min_supported_build": 1,
+  "download_size": 27098184,
+  "download_sha256": "f493fc247a8eb86bd4b0261154daf3176508653e8305589d585e13fe1f561d21"
 }
