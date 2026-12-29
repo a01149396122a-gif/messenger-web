@@ -1,9 +1,9 @@
 {
-  "latest_build": 342,
-  "latest_version": "0.3.150+342",
-  "download_url": "https://github.com/a01149396122a-gif/messenger/releases/download/v0.3.150.342/app-release.apk",
+  "latest_build": 343,
+  "latest_version": "0.3.150+343",
+  "download_url": "https://github.com/a01149396122a-gif/messenger/releases/download/v0.3.150.343/app-release.apk",
   "release_notes": "",
   "min_supported_build": 1,
-  "download_size": 27098184,
-  "download_sha256": "f493fc247a8eb86bd4b0261154daf3176508653e8305589d585e13fe1f561d21"
+  "download_size": 27124984,
+  "download_sha256": "4d37f3b99edd20087c0a770e1f23606c6b6cb26cef9fda85ed8db0f70e18e443"
 }
