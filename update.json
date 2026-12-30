@@ -1,9 +1,9 @@
 {
-  "latest_build": 343,
-  "latest_version": "0.3.150+343",
-  "download_url": "https://github.com/a01149396122a-gif/messenger/releases/download/v0.3.150.343/app-release.apk",
-  "release_notes": "",
+  "latest_build": 350,
+  "latest_version": "0.3.350+350",
+  "download_url": "https://github.com/a01149396122a-gif/messenger-releases/releases/download/v0.3.350.350/messenger-0.3.350.350-arm64-v8a.apk",
+  "release_notes": "تفكيك شاشة الشات (14483 → 12243 سطر) · إصلاح توقف مؤشر الصوت في النص · المؤشر ما يسبقش الصوت · إصلاح فيض لوحة الأرقام · 6 إصلاحات في بوابة الاختبار",
   "min_supported_build": 1,
-  "download_size": 27124984,
-  "download_sha256": "4d37f3b99edd20087c0a770e1f23606c6b6cb26cef9fda85ed8db0f70e18e443"
+  "download_size": 27145856,
+  "download_sha256": "070094d40a43548adc51bb14abd8dab3491c58fa6ce6df07c93c17d0dd5eeea9"
 }
