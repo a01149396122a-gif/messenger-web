@@ -1,0 +1,41 @@
+name: preview build
+
+# بناء نسخة معاينة من تطبيق messenger على مسار /preview/ — للاختبار بس.
+# مش بيلمس أي ملف في جذر الموقع (build 297 زي ما هو)، بيضيف مجلد preview.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: site
+      - uses: actions/checkout@v4
+        with:
+          repository: a01149396122a-gif/messenger
+          ref: audit/prod-readiness
+          path: src
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+      - run: cd src && flutter pub get
+      - name: Build web (preview)
+        run: cd src && flutter build web --release --base-href /messenger-web/preview/
+      - name: Publish to preview/
+        run: |
+          set -euo pipefail
+          cd site
+          rm -rf preview
+          cp -r ../src/build/web preview
+          git config user.name preview-bot
+          git config user.email preview-bot@users.noreply.github.com
+          git add preview
+          git commit -m "preview: messenger@${GITHUB_SHA}" || echo "nothing to commit"
+          git push
