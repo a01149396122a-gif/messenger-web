@@ -1,9 +1,9 @@
 {
-  "latest_build": 374,
-  "latest_version": "0.3.374+374",
-  "download_url": "https://github.com/a01149396122a-gif/messenger/releases/download/v0.3.374.374/kokly-0.3.374-arm64-v8a-0d297ccf.apk",
-  "release_notes": "المكالمات: صوت أوضح وثابت · شاشات الدخول بشكل جديد · قايمة المحادثات: علامات للجروب والطابور · الملف فوق السقف بقى يقول السبب",
+  "latest_build": 375,
+  "latest_version": "0.3.375+375",
+  "download_url": "https://github.com/a01149396122a-gif/messenger/releases/download/v0.3.375.375/kokly-0.3.375-arm64-v8a-95f2fe0c.apk",
+  "release_notes": "الوسائط: الصور والفيديوهات بقت تفتح على طول من غير ما تحمّل من جديد كل مرة · الرسايل الصوتية: بتشتغل على طول · سجل المكالمات عند ٣٦٠: الوقت مش بيختفي · فتح الشات: أسرع، ومش بيرجع يحمّل من الأول على الشبكة البطيئة · المكالمات: صوت أوضح وثابت · شاشات الدخول بشكل جديد · قايمة المحادثات: علامات للجروب والطابور · الملف فوق السقف بقى يقول السبب",
   "min_supported_build": 370,
-  "download_size": 27305904,
-  "download_sha256": "40bbb949c6bbbb9714ccf6bd1cb34817c0164707f9a805665bd7985477df506f"
+  "download_size": 27315480,
+  "download_sha256": "7ec0738d47601a987320af38dd73192786615822e98b4da199754c515285c998"
 }
