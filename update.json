@@ -1,9 +1,9 @@
 {
-  "latest_build": 350,
-  "latest_version": "0.3.350+350",
-  "download_url": "https://github.com/a01149396122a-gif/messenger-releases/releases/download/v0.3.350.350/messenger-0.3.350.350-arm64-v8a.apk",
-  "release_notes": "تفكيك شاشة الشات (14483 → 12243 سطر) · إصلاح توقف مؤشر الصوت في النص · المؤشر ما يسبقش الصوت · إصلاح فيض لوحة الأرقام · 6 إصلاحات في بوابة الاختبار",
+  "latest_build": 373,
+  "latest_version": "0.3.373+373",
+  "download_url": "https://github.com/a01149396122a-gif/messenger-releases/releases/download/v0.3.373.373-arm64/kokly-0.3.373-arm64-v8a-a51106f.apk",
+  "release_notes": "الجلسة الميتة: شاشة «جلستك خلصت» بدل لوب طلبات فاشلة · دوسة «حاول تاني» على الميديا بقت طلب واحد · الشات بيفتح على آخر رسالة",
   "min_supported_build": 1,
-  "download_size": 27145856,
-  "download_sha256": "070094d40a43548adc51bb14abd8dab3491c58fa6ce6df07c93c17d0dd5eeea9"
+  "download_size": 27284156,
+  "download_sha256": "28a2699a495dafd5c283da1ce197f6bce8f5934293a8f51ea468055bd8d13154"
 }
